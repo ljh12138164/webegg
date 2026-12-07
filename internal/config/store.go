@@ -33,12 +33,25 @@ type Project struct {
 	AddedAt string `json:"addedAt"`
 }
 
+const DefaultProfileID = "default"
+
+type BrowserProfile struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Email     string `json:"email,omitempty"`
+	Plan      string `json:"plan,omitempty"`
+	CreatedAt string `json:"createdAt"`
+}
+
 type state struct {
-	Version        int       `json:"version"`
-	Projects       []Project `json:"projects"`
-	TokenHash      string    `json:"tokenHash,omitempty"`
-	AutomationMode string    `json:"automationMode,omitempty"`
-	ToolCallLimit  int       `json:"toolCallLimit,omitempty"`
+	Version         int              `json:"version"`
+	Projects        []Project        `json:"projects"`
+	TokenHash       string           `json:"tokenHash,omitempty"`
+	AutomationMode  string           `json:"automationMode,omitempty"`
+	ToolCallLimit   int              `json:"toolCallLimit,omitempty"`
+	AutoHideHost    bool             `json:"autoHideHost,omitempty"`
+	Profiles        []BrowserProfile `json:"profiles,omitempty"`
+	ActiveProfileID string           `json:"activeProfileId,omitempty"`
 }
 
 type Store struct {
@@ -67,6 +80,7 @@ func Open(path string) (*Store, error) {
 
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		store.ensureDefaultProfile()
 		return store, nil
 	}
 	if err != nil {
@@ -90,6 +104,7 @@ func Open(path string) (*Store, error) {
 	if store.state.ToolCallLimit < 0 || store.state.ToolCallLimit > 10000 {
 		return nil, fmt.Errorf("不支持的工具调用上限 %d", store.state.ToolCallLimit)
 	}
+	store.ensureDefaultProfile()
 	return store, nil
 }
 
@@ -150,6 +165,208 @@ func (s *Store) SetToolCallLimit(limit int) error {
 	s.state.ToolCallLimit = limit
 	if err := s.saveLocked(); err != nil {
 		s.state.ToolCallLimit = previous
+		return err
+	}
+	return nil
+}
+
+func (s *Store) AutoHideHost() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.AutoHideHost
+}
+
+func (s *Store) SetAutoHideHost(enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.state.AutoHideHost
+	s.state.AutoHideHost = enabled
+	if err := s.saveLocked(); err != nil {
+		s.state.AutoHideHost = previous
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureDefaultProfile() {
+	hasDefault := false
+	for _, p := range s.state.Profiles {
+		if p.ID == DefaultProfileID {
+			hasDefault = true
+			break
+		}
+	}
+	if !hasDefault {
+		defaultProfile := BrowserProfile{
+			ID:        DefaultProfileID,
+			Name:      "默认账号",
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		}
+		s.state.Profiles = append([]BrowserProfile{defaultProfile}, s.state.Profiles...)
+	}
+	activeValid := false
+	for _, p := range s.state.Profiles {
+		if p.ID == s.state.ActiveProfileID {
+			activeValid = true
+			break
+		}
+	}
+	if !activeValid {
+		s.state.ActiveProfileID = DefaultProfileID
+	}
+}
+
+func (s *Store) Profiles() []BrowserProfile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]BrowserProfile, len(s.state.Profiles))
+	copy(out, s.state.Profiles)
+	return out
+}
+
+func (s *Store) ActiveProfileID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.state.ActiveProfileID == "" {
+		return DefaultProfileID
+	}
+	return s.state.ActiveProfileID
+}
+
+func (s *Store) SetActiveProfile(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for _, p := range s.state.Profiles {
+		if p.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errors.New("浏览器账号配置不存在")
+	}
+	if s.state.ActiveProfileID == id {
+		return nil
+	}
+	prev := s.state.ActiveProfileID
+	s.state.ActiveProfileID = id
+	if err := s.saveLocked(); err != nil {
+		s.state.ActiveProfileID = prev
+		return err
+	}
+	return nil
+}
+
+func (s *Store) CreateProfile(name string) (BrowserProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureDefaultProfile()
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = fmt.Sprintf("账号 %d", len(s.state.Profiles)+1)
+	}
+	id, err := randomID()
+	if err != nil {
+		return BrowserProfile{}, fmt.Errorf("生成账号标识: %w", err)
+	}
+	profile := BrowserProfile{
+		ID:        "acc_" + id[:12],
+		Name:      name,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	prev := s.state.Profiles
+	s.state.Profiles = append(s.state.Profiles, profile)
+	if err := s.saveLocked(); err != nil {
+		s.state.Profiles = prev
+		return BrowserProfile{}, err
+	}
+	return profile, nil
+}
+
+func (s *Store) UpdateProfileMeta(id, email, plan string) error {
+	email = strings.TrimSpace(email)
+	plan = strings.TrimSpace(plan)
+	if id == "" {
+		id = DefaultProfileID
+	}
+	if email == "" && plan == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Profiles {
+		if s.state.Profiles[i].ID == id {
+			changed := false
+			if email != "" && s.state.Profiles[i].Email != email {
+				s.state.Profiles[i].Email = email
+				changed = true
+			}
+			if plan != "" && s.state.Profiles[i].Plan != plan {
+				s.state.Profiles[i].Plan = plan
+				changed = true
+			}
+			if !changed {
+				return nil
+			}
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+func (s *Store) RenameProfile(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("账号名称不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Profiles {
+		if s.state.Profiles[i].ID == id {
+			prev := s.state.Profiles[i].Name
+			if prev == name {
+				return nil
+			}
+			s.state.Profiles[i].Name = name
+			if err := s.saveLocked(); err != nil {
+				s.state.Profiles[i].Name = prev
+				return err
+			}
+			return nil
+		}
+	}
+	return errors.New("浏览器账号配置不存在")
+}
+
+func (s *Store) DeleteProfile(id string) error {
+	if id == "" || id == DefaultProfileID {
+		return errors.New("不能删除默认浏览器账号")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i, p := range s.state.Profiles {
+		if p.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return errors.New("浏览器账号配置不存在")
+	}
+	prevProfiles := s.state.Profiles
+	prevActive := s.state.ActiveProfileID
+	next := make([]BrowserProfile, 0, len(prevProfiles)-1)
+	next = append(next, prevProfiles[:idx]...)
+	next = append(next, prevProfiles[idx+1:]...)
+	s.state.Profiles = next
+	if s.state.ActiveProfileID == id {
+		s.state.ActiveProfileID = DefaultProfileID
+	}
+	if err := s.saveLocked(); err != nil {
+		s.state.Profiles = prevProfiles
+		s.state.ActiveProfileID = prevActive
 		return err
 	}
 	return nil

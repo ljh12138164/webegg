@@ -55,12 +55,5 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      - name: Extension tests
-        working-directory: extension
-        run: npm test
-
-      - name: Validate extension manifest
-        run: node -e "const m=require('./extension/manifest.json'); if(m.manifest_version!==3||!m.version) process.exit(1); console.log('Manifest',m.version)"
-
       - name: Wails build
         run: wails build -clean -o WebEgg.exe

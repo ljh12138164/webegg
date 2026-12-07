@@ -1,6 +1,33 @@
 import type {ReactNode} from 'react';
 
-export type ChatIconName = 'message' | 'plus' | 'send' | 'archive' | 'restore' | 'tool' | 'check' | 'loader' | 'file' | 'terminal' | 'search' | 'folder' | 'code' | 'chevron' | 'sparkles' | 'alert' | 'trash' | 'grid';
+export type ChatIconName =
+    | 'message'
+    | 'plus'
+    | 'send'
+    | 'archive'
+    | 'restore'
+    | 'tool'
+    | 'check'
+    | 'loader'
+    | 'file'
+    | 'terminal'
+    | 'search'
+    | 'folder'
+    | 'code'
+    | 'chevron'
+    | 'sparkles'
+    | 'alert'
+    | 'trash'
+    | 'grid'
+    | 'paperclip'
+    | 'folderCode'
+    | 'copy'
+    | 'user'
+    | 'logout'
+    | 'brain'
+    | 'sliders'
+    | 'arrowDown'
+    | 'at';
 
 export function ChatIcon({name, size = 17}: {name: ChatIconName; size?: number}) {
     const paths: Record<ChatIconName, ReactNode> = {
@@ -22,6 +49,15 @@ export function ChatIcon({name, size = 17}: {name: ChatIconName; size?: number})
         alert: <><path d="M12 3 2.8 19h18.4ZM12 9v4M12 17h.01"/></>,
         trash: <><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/></>,
         grid: <><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></>,
+        paperclip: <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>,
+        folderCode: <><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="m10 10-2 2 2 2M14 10l2 2-2 2"/></>,
+        copy: <><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></>,
+        user: <><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.5 3.6-6 8-6s8 2.5 8 6"/></>,
+        logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/></>,
+        brain: <><path d="M9.5 3a3.5 3.5 0 0 0-3.3 4.6A3.5 3.5 0 0 0 5 14a3.5 3.5 0 0 0 4.5 5.2V3Z"/><path d="M14.5 3a3.5 3.5 0 0 1 3.3 4.6A3.5 3.5 0 0 1 19 14a3.5 3.5 0 0 1-4.5 5.2V3Z"/></>,
+        sliders: <><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4"/></>,
+        arrowDown: <path d="M12 5v14M6 13l6 6 6-6"/>,
+        at: <><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></>,
     };
     return <svg className="chat-icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
 }

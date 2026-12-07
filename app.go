@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -12,6 +15,7 @@ import (
 	"webegg-next/internal/bridge"
 	"webegg-next/internal/chat"
 	"webegg-next/internal/config"
+	"webegg-next/internal/host"
 	localserver "webegg-next/internal/server"
 )
 
@@ -41,18 +45,30 @@ type ActivityStatus struct {
 	Time string `json:"time,omitempty"`
 }
 
+type QuotaReport struct {
+	Quota        host.QuotaInfo    `json:"quota"`
+	AccountEmail string            `json:"accountEmail,omitempty"`
+	CurrentModel string            `json:"currentModel,omitempty"`
+	AccountUsage chat.AccountUsage `json:"accountUsage"`
+	Models       []chat.ModelUsage `json:"models"`
+}
+
 type Snapshot struct {
-	Service          ServiceStatus     `json:"service"`
-	Extension        ExtensionStatus   `json:"extension"`
-	Provider         ExtensionStatus   `json:"provider"`
-	Activity         ActivityStatus    `json:"activity"`
-	Projects         []config.Project  `json:"projects"`
-	TokenConfigured  bool              `json:"tokenConfigured"`
-	AutomationMode   string            `json:"automationMode"`
-	ToolCallLimit    int               `json:"toolCallLimit"`
-	PendingApprovals []PendingApproval `json:"pendingApprovals"`
-	Usage            chat.Usage        `json:"usage"`
-	ToolCount        int               `json:"toolCount"`
+	Service          ServiceStatus           `json:"service"`
+	Extension        ExtensionStatus         `json:"extension"`
+	Provider         ExtensionStatus         `json:"provider"`
+	Host             host.Status             `json:"host"`
+	Activity         ActivityStatus          `json:"activity"`
+	Projects         []config.Project        `json:"projects"`
+	Profiles         []config.BrowserProfile `json:"profiles"`
+	ActiveProfileID  string                  `json:"activeProfileId"`
+	TokenConfigured  bool                    `json:"tokenConfigured"`
+	AutomationMode   string                  `json:"automationMode"`
+	ToolCallLimit    int                     `json:"toolCallLimit"`
+	AutoHideHost     bool                    `json:"autoHideHost"`
+	PendingApprovals []PendingApproval       `json:"pendingApprovals"`
+	Usage            chat.Usage              `json:"usage"`
+	ToolCount        int                     `json:"toolCount"`
 }
 
 type App struct {
@@ -61,6 +77,9 @@ type App struct {
 	server       *localserver.Server
 	chatStore    *chat.Store
 	chatBridge   *bridge.Bridge
+	hostMgr      *host.Manager
+	hostCtrl     *bridge.HostController
+	mcpCleanup   func()
 	startupError string
 }
 
@@ -82,31 +101,81 @@ func (a *App) startup(ctx context.Context) {
 		return
 	}
 	a.store = store
+	hostMgr, err := host.NewManager()
+	if err != nil {
+		a.startupError = err.Error()
+		return
+	}
+	hostMgr.OnStatusChange(func(status host.Status) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "host:status", status)
+		}
+	})
+	if activeID := store.ActiveProfileID(); activeID != "" && activeID != config.DefaultProfileID {
+		if pDir, sPath, pathErr := host.ProfilePaths(activeID); pathErr == nil {
+			hostMgr.SwitchProfilePaths(activeID, pDir, sPath)
+		}
+	}
+	a.hostMgr = hostMgr
+	otherInstancesRunning := hostMgr.HasOtherLiveInstances()
+	_ = hostMgr.RegisterInstance("")
+
 	chatStore, err := chat.Open(store.ChatStorePath())
 	if err != nil {
 		a.startupError = err.Error()
 		return
 	}
 	a.chatStore = chatStore
-	if err := a.chatStore.RecoverInterrupted(); err != nil {
+	if !otherInstancesRunning {
+		if err := a.chatStore.RecoverInterrupted(); err != nil {
+			a.startupError = err.Error()
+			return
+		}
+	}
+	a.chatBridge = bridge.New(chatStore)
+	a.chatBridge.SetOnUpdate(func(conversationID string) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "chat:updated", conversationID)
+		}
+	})
+
+	a.server = localserver.New(defaultServerAddress, store.TokenHash, store)
+	if err := a.server.Start(); err != nil {
 		a.startupError = err.Error()
 		return
 	}
-	a.chatBridge = bridge.New(chatStore)
 
-	a.server = localserver.New(defaultServerAddress, store.TokenHash, store)
-	a.server.SetChatBridge(a.chatBridge)
-	if err := a.server.Start(); err != nil {
+	executor, cleanup, err := a.server.NewInProcessExecutor(ctx)
+	if err != nil {
 		a.startupError = err.Error()
+		return
 	}
+	a.mcpCleanup = cleanup
+
+	a.hostCtrl = a.chatBridge.AttachHost(hostMgr, store, executor, a.server.Approvals(), a.server.RecordToolActivity)
+	a.hostCtrl.Start(ctx)
+
+	go func() {
+		if _, ok := a.hostMgr.TryAttachExisting(ctx); ok {
+			_, _ = a.hostCtrl.Reconnect(ctx)
+			return
+		}
+		_, _ = a.hostCtrl.Launch(ctx)
+	}()
 }
 
 func (a *App) shutdown(_ context.Context) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if a.hostCtrl != nil {
+		_ = a.hostCtrl.ShutdownHost(ctx)
+	}
+	if a.mcpCleanup != nil {
+		a.mcpCleanup()
+	}
 	if a.server == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	_ = a.server.Close(ctx)
 }
 
@@ -117,27 +186,32 @@ func (a *App) GetSnapshot() Snapshot {
 			Error: a.startupError,
 		},
 		Projects:         make([]config.Project, 0),
+		Profiles:         make([]config.BrowserProfile, 0),
+		ActiveProfileID:  config.DefaultProfileID,
 		AutomationMode:   config.ModeAutomatic,
 		PendingApprovals: make([]PendingApproval, 0),
 		Provider:         ExtensionStatus{},
-		Usage:            chat.Usage{Tools: []chat.ToolUsage{}, Categories: []chat.CategoryUsage{}, Days: []chat.DayUsage{}},
+		Host:             a.GetHostStatus(),
+		Usage:            chat.Usage{Tools: []chat.ToolUsage{}, Categories: []chat.CategoryUsage{}, Days: []chat.DayUsage{}, Models: []chat.ModelUsage{}, Accounts: []chat.AccountUsage{}},
 	}
 	if a.store != nil {
 		snapshot.Projects = a.store.Projects()
+		snapshot.Profiles = a.store.Profiles()
+		snapshot.ActiveProfileID = a.store.ActiveProfileID()
 		snapshot.TokenConfigured = a.store.HasToken()
 		snapshot.AutomationMode = a.store.AutomationMode()
 		snapshot.ToolCallLimit = a.store.ToolCallLimit()
+		snapshot.AutoHideHost = a.store.AutoHideHost()
 	}
 	if a.chatStore != nil {
 		snapshot.Usage = a.chatStore.Usage(7)
 	}
+	if snapshot.Host.State == host.StateReady {
+		snapshot.Provider.Connected = true
+		snapshot.Provider.LastSeen = snapshot.Host.LastSeen
+	}
 	if a.server != nil {
 		snapshot.ToolCount = a.server.ToolCount()
-		providerSeen := a.server.ProviderLastSeen()
-		if !providerSeen.IsZero() {
-			snapshot.Provider.LastSeen = providerSeen.Format(time.RFC3339)
-			snapshot.Provider.Connected = time.Since(providerSeen) <= 75*time.Second
-		}
 		snapshot.Service.Running = a.server.Running()
 		if a.server.Running() {
 			snapshot.Service.URL = a.server.MCPURL()
@@ -328,8 +402,383 @@ func (a *App) ResolveApproval(id string, approved bool) error {
 	return a.server.ResolveApproval(id, approved)
 }
 
+func (a *App) LaunchGeminiHost() (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateError, Error: "宿主控制器未就绪"}, errors.New("宿主控制器未就绪")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.hostCtrl.Launch(ctx)
+}
+
+func (a *App) ReconnectGeminiHost() (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateError, Error: "宿主控制器未就绪"}, errors.New("宿主控制器未就绪")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.hostCtrl.Reconnect(ctx)
+}
+
+func (a *App) FocusGeminiWindow() error {
+	if a.hostMgr == nil {
+		return errors.New("宿主管理器未就绪")
+	}
+	return a.hostMgr.FocusWindow()
+}
+
+func (a *App) HideGeminiWindow() error {
+	if a.hostMgr == nil {
+		return errors.New("宿主管理器未就绪")
+	}
+	return a.hostMgr.HideWindow()
+}
+
+func (a *App) SetAutoHideHost(enabled bool) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	if err := a.store.SetAutoHideHost(enabled); err != nil {
+		return err
+	}
+	if enabled && a.hostMgr != nil && a.hostMgr.Status().State == host.StateReady {
+		_ = a.hostMgr.HideWindow()
+	}
+	return nil
+}
+
+func (a *App) GetHostStatus() host.Status {
+	if a.hostMgr == nil {
+		return host.Status{State: host.StateStopped, Models: []host.ModelOption{}}
+	}
+	return a.hostMgr.Status()
+}
+
+func (a *App) RefreshHostMetadata() (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped, Models: []host.ModelOption{}}, errors.New("宿主控制器未就绪")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.hostCtrl.RefreshMetadata(ctx)
+}
+
+func (a *App) SwitchGeminiModel(modelName string) (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped, Models: []host.ModelOption{}}, errors.New("宿主控制器未就绪")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.hostCtrl.SwitchModel(ctx, modelName)
+}
+
+func (a *App) StopGeneration(conversationID string) error {
+	if a.hostCtrl == nil {
+		if a.chatStore == nil {
+			return errors.New("会话存储未就绪")
+		}
+		return a.chatStore.CancelActive(conversationID)
+	}
+	return a.hostCtrl.CancelConversation(conversationID)
+}
+
+func (a *App) RenameConversation(conversationID, title string) (chat.Conversation, error) {
+	if a.chatStore == nil {
+		return chat.Conversation{}, errors.New("会话存储未就绪")
+	}
+	return a.chatStore.Rename(conversationID, title)
+}
+
+func (a *App) ForkConversation(conversationID, messageID string) (chat.Conversation, error) {
+	if a.chatStore == nil {
+		return chat.Conversation{}, errors.New("会话存储未就绪")
+	}
+	forked, err := a.chatStore.Fork(conversationID, messageID)
+	if err != nil {
+		return chat.Conversation{}, err
+	}
+	return forked, nil
+}
+
+func (a *App) RegenerateMessage(conversationID string) (chat.Conversation, error) {
+	if a.chatBridge == nil || a.chatStore == nil {
+		return chat.Conversation{}, errors.New("网页对话桥接未就绪")
+	}
+	if a.hostCtrl != nil {
+		_ = a.hostCtrl.CancelConversation(conversationID)
+	}
+	prompt, updated, err := a.chatStore.PrepareRegenerate(conversationID)
+	if err != nil {
+		return chat.Conversation{}, err
+	}
+	if _, err := a.chatBridge.EnqueueExisting(conversationID, prompt); err != nil {
+		return chat.Conversation{}, err
+	}
+	return updated, nil
+}
+
+func (a *App) EditAndResendMessage(conversationID, messageID, content string) (chat.Conversation, error) {
+	if a.chatBridge == nil || a.chatStore == nil {
+		return chat.Conversation{}, errors.New("网页对话桥接未就绪")
+	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return chat.Conversation{}, errors.New("消息不能为空")
+	}
+	if len(content) > 100000 {
+		return chat.Conversation{}, errors.New("单条消息不能超过 100000 字节")
+	}
+	if a.hostCtrl != nil {
+		_ = a.hostCtrl.CancelConversation(conversationID)
+	}
+	updated, err := a.chatStore.EditUserMessage(conversationID, messageID, content)
+	if err != nil {
+		return chat.Conversation{}, err
+	}
+	if _, err := a.chatBridge.EnqueueExisting(conversationID, content); err != nil {
+		return chat.Conversation{}, err
+	}
+	return updated, nil
+}
+
 func (a *App) CopyText(text string) error {
 	return runtime.ClipboardSetText(a.ctx, text)
+}
+
+func (a *App) SelectGeminiOption(conversationID, optionLabel string) (chat.Conversation, error) {
+	if a.chatBridge == nil || a.chatStore == nil {
+		return chat.Conversation{}, errors.New("网页对话桥接未就绪")
+	}
+	optionLabel = strings.TrimSpace(optionLabel)
+	if optionLabel == "" {
+		return chat.Conversation{}, errors.New("选项内容不能为空")
+	}
+	conversation, err := a.chatStore.Get(conversationID)
+	if err != nil {
+		return chat.Conversation{}, err
+	}
+	if _, ok := a.store.Project(conversation.ProjectID); !ok {
+		return chat.Conversation{}, errors.New("项目授权已移除")
+	}
+	if _, err := a.chatBridge.SendOption(conversationID, optionLabel); err != nil {
+		return chat.Conversation{}, err
+	}
+	return a.chatStore.Get(conversationID)
+}
+
+func (a *App) PickAndUploadFiles() ([]string, error) {
+	if a.hostCtrl == nil {
+		return nil, errors.New("宿主控制器未就绪")
+	}
+	files, err := runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择要上传到 Gemini 的文件",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return []string{}, nil
+	}
+	return a.hostCtrl.UploadFiles(a.opContext(), files, false)
+}
+
+func (a *App) PickAndImportCodeFolder() ([]string, error) {
+	if a.hostCtrl == nil {
+		return nil, errors.New("宿主控制器未就绪")
+	}
+	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择要导入到 Gemini 的代码文件夹",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if dir == "" {
+		return []string{}, nil
+	}
+	return a.hostCtrl.ImportCodeFolder(a.opContext(), dir)
+}
+
+func (a *App) UploadProjectFiles(projectID string, relPaths []string) ([]string, error) {
+	if err := a.projectReady(projectID); err != nil {
+		return nil, err
+	}
+	if a.hostCtrl == nil {
+		return nil, errors.New("宿主控制器未就绪")
+	}
+	project, ok := a.store.Project(projectID)
+	if !ok {
+		return nil, errors.New("项目不存在")
+	}
+	rootClean := filepath.Clean(project.Path)
+	resolved := make([]string, 0, len(relPaths))
+	for _, rel := range relPaths {
+		rel = strings.TrimSpace(rel)
+		if rel == "" {
+			continue
+		}
+		joined := filepath.Clean(filepath.Join(rootClean, filepath.FromSlash(rel)))
+		relCheck, err := filepath.Rel(rootClean, joined)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+			return nil, errors.New("拒绝访问项目目录之外的文件")
+		}
+		info, err := os.Stat(joined)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		resolved = append(resolved, joined)
+	}
+	if len(resolved) == 0 {
+		return nil, errors.New("未找到可上传的项目文件")
+	}
+	return a.hostCtrl.UploadFiles(a.opContext(), resolved, false)
+}
+
+func (a *App) ListProjectFiles(projectID, query string) ([]string, error) {
+	if err := a.projectReady(projectID); err != nil {
+		return []string{}, err
+	}
+	project, ok := a.store.Project(projectID)
+	if !ok {
+		return []string{}, nil
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	skipDirs := map[string]bool{
+		".git": true, "node_modules": true, "dist": true, "build": true,
+		"bin": true, "out": true, "vendor": true, ".next": true, "__pycache__": true,
+	}
+	var results []string
+	errStop := errors.New("limit_reached")
+	_ = filepath.WalkDir(project.Path, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != project.Path && skipDirs[strings.ToLower(d.Name())] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(project.Path, path)
+		if err != nil {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		if q == "" || strings.Contains(strings.ToLower(slash), q) {
+			results = append(results, slash)
+			if len(results) >= 40 {
+				return errStop
+			}
+		}
+		return nil
+	})
+	return results, nil
+}
+
+func (a *App) ClearGeminiAttachments() error {
+	if a.hostCtrl == nil {
+		return nil
+	}
+	return a.hostCtrl.ClearAttachments(a.opContext())
+}
+
+func (a *App) ToggleGeminiWebTool(name string) (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped}, errors.New("宿主控制器未就绪")
+	}
+	return a.hostCtrl.ToggleWebTool(a.opContext(), name)
+}
+
+func (a *App) QueryQuota() (QuotaReport, error) {
+	report := QuotaReport{
+		Models: []chat.ModelUsage{},
+	}
+	if a.hostCtrl != nil {
+		quota, err := a.hostCtrl.QueryQuota(a.opContext())
+		if err != nil {
+			return report, err
+		}
+		report.Quota = quota
+	}
+	st := a.GetHostStatus()
+	report.AccountEmail = st.AccountEmail
+	report.CurrentModel = st.CurrentModel
+	if report.Quota.Status == "" {
+		report.Quota = st.Quota
+	}
+	if a.chatStore != nil {
+		usage := a.chatStore.Usage(7)
+		report.Models = usage.Models
+		report.AccountUsage = a.chatStore.AccountWindowUsage(st.AccountEmail)
+	}
+	return report, nil
+}
+
+func (a *App) SignOutGemini() (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped}, errors.New("宿主控制器未就绪")
+	}
+	return a.hostCtrl.SignOut(a.opContext())
+}
+
+func (a *App) CreateAndSwitchProfile(name string) (host.Status, error) {
+	if err := a.ready(); err != nil {
+		return host.Status{State: host.StateStopped}, err
+	}
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped}, errors.New("宿主控制器未就绪")
+	}
+	profile, err := a.store.CreateProfile(name)
+	if err != nil {
+		return a.GetHostStatus(), err
+	}
+	return a.hostCtrl.SwitchProfile(a.opContext(), profile.ID)
+}
+
+func (a *App) SwitchProfile(profileID string) (host.Status, error) {
+	if err := a.ready(); err != nil {
+		return host.Status{State: host.StateStopped}, err
+	}
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped}, errors.New("宿主控制器未就绪")
+	}
+	return a.hostCtrl.SwitchProfile(a.opContext(), profileID)
+}
+
+func (a *App) RenameProfile(profileID, name string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	return a.store.RenameProfile(profileID, name)
+}
+
+func (a *App) DeleteProfile(profileID string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	wasActive := a.store.ActiveProfileID() == profileID
+	if err := a.store.DeleteProfile(profileID); err != nil {
+		return err
+	}
+	if wasActive && a.hostCtrl != nil {
+		_, err := a.hostCtrl.SwitchProfile(a.opContext(), config.DefaultProfileID)
+		return err
+	}
+	return nil
+}
+
+func (a *App) opContext() context.Context {
+	if a.ctx != nil {
+		return a.ctx
+	}
+	return context.Background()
 }
 
 func (a *App) ready() error {

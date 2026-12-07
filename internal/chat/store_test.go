@@ -161,3 +161,103 @@ func TestTidyEmptyRemovesOnlyEmptyActiveConversations(t *testing.T) {
 		t.Fatal("archived conversations must not be removed by tidy")
 	}
 }
+
+func TestModelUsageRenameForkEditAndRegenerate(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "chats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.Create("proj_1", "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetGeminiSession(conv.ID, "https://gemini.google.com/app/abc123", "Neon 高"); err != nil {
+		t.Fatal(err)
+	}
+	u1, err := store.AddUserMessage(conv.ID, "第一条问题")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantMeta(conv.ID, "Neon 高", "user@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantByCommand(conv.ID, "第一条回答", "complete", true); err != nil {
+		t.Fatal(err)
+	}
+
+	usage := store.Usage(7)
+	if len(usage.Models) != 1 || usage.Models[0].Model != "Neon 高" || usage.Models[0].Messages != 2 || usage.EstimatedTokens <= 0 {
+		t.Fatalf("unexpected model usage stats: %#v", usage.Models)
+	}
+
+	renamed, err := store.Rename(conv.ID, "自定义会话标题")
+	if err != nil || renamed.Title != "自定义会话标题" {
+		t.Fatalf("rename failed: %#v, %v", renamed, err)
+	}
+
+	forked, err := store.Fork(conv.ID, u1.ID)
+	if err != nil || forked.ID == conv.ID || len(forked.Messages) != 1 || forked.GeminiURL != "" {
+		t.Fatalf("fork failed: %#v, %v", forked, err)
+	}
+
+	edited, err := store.EditUserMessage(conv.ID, u1.ID, "修改后的问题")
+	if err != nil || len(edited.Messages) != 2 || edited.Messages[0].Content != "修改后的问题" || edited.Messages[1].Status != "queued" {
+		t.Fatalf("edit user message failed: %#v, %v", edited, err)
+	}
+
+	prompt, regen, err := store.PrepareRegenerate(conv.ID)
+	if err != nil || prompt != "修改后的问题" || len(regen.Messages) != 2 || regen.Messages[1].Status != "queued" {
+		t.Fatalf("prepare regenerate failed: prompt=%q conv=%#v err=%v", prompt, regen, err)
+	}
+}
+
+func TestExtrasOptionsAndAccountWindowUsage(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "chats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.Create("proj_1", "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddUserMessage(conv.ID, "帮我看下这个文件"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetLatestUserAttachments(conv.ID, []string{"app.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantMeta(conv.ID, "Neon 高", "acc@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	opts := []PromptOption{{Label: "方案 A", Description: "继续修改"}, {Label: "方案 B"}}
+	if err := store.SetAssistantExtras(conv.ID, "先检查路由与状态流", opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantByCommand(conv.ID, "请选择方案", "complete", true); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.Get(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages[0].Attachments) != 1 || got.Messages[0].Attachments[0] != "app.go" {
+		t.Fatalf("expected user attachment saved, got %#v", got.Messages[0].Attachments)
+	}
+	if got.Messages[1].Thought != "先检查路由与状态流" || len(got.Messages[1].Options) != 2 {
+		t.Fatalf("expected thought and options saved, got %#v", got.Messages[1])
+	}
+
+	acc := store.AccountWindowUsage("acc@example.com")
+	if acc.Messages3h != 2 || acc.Messages24h != 2 || acc.Messages7d != 2 || acc.Tokens24h <= 0 {
+		t.Fatalf("unexpected account window stats: %#v", acc)
+	}
+
+	if err := store.ClearConversationOptions(conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	cleared, _ := store.Get(conv.ID)
+	if len(cleared.Messages[1].Options) != 0 {
+		t.Fatalf("expected options cleared, got %#v", cleared.Messages[1].Options)
+	}
+}

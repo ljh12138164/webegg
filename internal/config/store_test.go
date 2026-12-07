@@ -92,3 +92,79 @@ func TestOpenRejectsInvalidConfig(t *testing.T) {
 		t.Fatal("expected malformed config to be rejected")
 	}
 }
+
+func TestAutoHideHostPersistence(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	store, err := Open(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.AutoHideHost() {
+		t.Fatal("expected AutoHideHost default false")
+	}
+	if err := store.SetAutoHideHost(true); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reopened.AutoHideHost() {
+		t.Fatal("expected AutoHideHost=true after reload")
+	}
+}
+
+func TestProfilesLifecycleAndDefaultProtection(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	store, err := Open(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.ActiveProfileID() != DefaultProfileID {
+		t.Fatalf("expected default active profile, got %q", store.ActiveProfileID())
+	}
+	if len(store.Profiles()) != 1 || store.Profiles()[0].ID != DefaultProfileID {
+		t.Fatalf("expected seeded default profile, got %#v", store.Profiles())
+	}
+	if err := store.DeleteProfile(DefaultProfileID); err == nil {
+		t.Fatal("must reject deleting default profile")
+	}
+
+	p2, err := store.CreateProfile("工作账号")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetActiveProfile(p2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateProfileMeta(p2.ID, "work@example.com", "Google AI Pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RenameProfile(p2.ID, "主工作号"); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.ActiveProfileID() != p2.ID {
+		t.Fatalf("expected active profile %q after reopen, got %q", p2.ID, reopened.ActiveProfileID())
+	}
+	var found BrowserProfile
+	for _, p := range reopened.Profiles() {
+		if p.ID == p2.ID {
+			found = p
+		}
+	}
+	if found.Name != "主工作号" || found.Email != "work@example.com" || found.Plan != "Google AI Pro" {
+		t.Fatalf("unexpected persisted profile metadata: %#v", found)
+	}
+
+	if err := reopened.DeleteProfile(p2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.ActiveProfileID() != DefaultProfileID {
+		t.Fatalf("expected active profile fallback to default after delete, got %q", reopened.ActiveProfileID())
+	}
+}

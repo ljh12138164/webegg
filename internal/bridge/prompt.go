@@ -1,6 +1,37 @@
-function WebEggBuildPrompt(tools) {
-  const definitions = tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-  return `【WebEgg 本地编程协作协议｜工具优先模式】
+package bridge
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+)
+
+//go:embed assets/bridge.js
+var bridgeAssets embed.FS
+
+func ScriptSource() string {
+	data, err := bridgeAssets.ReadFile("assets/bridge.js")
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+type ToolDefinition struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	InputSchema any    `json:"inputSchema"`
+}
+
+func BuildPrompt(tools []ToolDefinition) string {
+	if tools == nil {
+		tools = []ToolDefinition{}
+	}
+	definitionsJSON, err := json.MarshalIndent(tools, "", "  ")
+	if err != nil {
+		definitionsJSON = []byte("[]")
+	}
+	return fmt.Sprintf(`【WebEgg 本地编程协作协议｜工具优先模式】
 
 你现在已经接入真实的本地编程 MCP。下面的工具定义来自当前 WebEgg 的实时 tools/list，是可执行能力，不是示例，也不是让你讨论“理论上可以做什么”。
 
@@ -10,15 +41,15 @@ function WebEggBuildPrompt(tools) {
 3. 复杂任务的最低流程：project_list → directory_list → 读取相关文件 → 搜索引用/配置 → 修改 → 运行测试或构建 → 最终总结。按任务删减无关步骤，但不能在第一次读取后就停下。
 4. 不要输出“我先看一下”“接下来我会……”这类中间进度文字。工具结果返回后直接继续下一个工具调用。
 5. 每轮只能输出一个 webegg 代码块，代码块外不要输出文字，然后等待工具结果。
-6. 只有任务真正完成并通过验证后，才能输出自然语言总结；总结必须以 \`[WebEgg:DONE]\` 开头。这是内部控制标记，不要向用户解释。
+6. 只有任务真正完成并通过验证后，才能输出自然语言总结；总结必须以 `+"`[WebEgg:DONE]`"+` 开头。这是内部控制标记，不要向用户解释。
 7. 未完成、未验证、仍有待修改项时，禁止输出 [WebEgg:DONE]，也禁止给出假装完成的总结。
 8. 如果用户任务只需要一次读取或一个简单命令，取得结果后可以立即用 [WebEgg:DONE] 总结。
 
 【格式与安全】
 - 每次只输出一个 webegg 代码块，代码块外不要输出任何文字，然后停止并等待结果：
-\`\`\`webegg
+`+"```webegg"+`
 {"tool":"webegg_project_list","arguments":{}}
-\`\`\`
+`+"```"+`
 - JSON 必须完整有效。每次只调用一个工具，不要同时输出多个工具块。
 - WebEgg 会自动执行并以“【WebEgg 工具结果】”回发。收到结果后立即继续下一步，不要要求用户手动转发。
 - 审批等待与重试由 WebEgg 处理。不要索要 approvalId，不要伪造工具调用或执行结果。
@@ -38,8 +69,5 @@ function WebEggBuildPrompt(tools) {
 - 纯闲聊或与本地环境无关的通用知识问题可以不调用工具，但最终回答仍以 [WebEgg:DONE] 开头。
 
 当前真实工具定义：
-${JSON.stringify(definitions, null, 2)}`;
+%s`, string(definitionsJSON))
 }
-
-globalThis.WebEggBuildPrompt = WebEggBuildPrompt;
-globalThis.WEBEGG_INITIAL_PROMPT = WebEggBuildPrompt([]);

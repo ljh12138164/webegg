@@ -14,12 +14,36 @@ export function ClearConversations(arg1) {
   return window['go']['main']['App']['ClearConversations'](arg1);
 }
 
+export function ClearGeminiAttachments() {
+  return window['go']['main']['App']['ClearGeminiAttachments']();
+}
+
 export function CopyText(arg1) {
   return window['go']['main']['App']['CopyText'](arg1);
 }
 
+export function CreateAndSwitchProfile(arg1) {
+  return window['go']['main']['App']['CreateAndSwitchProfile'](arg1);
+}
+
 export function CreateConversation(arg1) {
   return window['go']['main']['App']['CreateConversation'](arg1);
+}
+
+export function DeleteProfile(arg1) {
+  return window['go']['main']['App']['DeleteProfile'](arg1);
+}
+
+export function EditAndResendMessage(arg1, arg2, arg3) {
+  return window['go']['main']['App']['EditAndResendMessage'](arg1, arg2, arg3);
+}
+
+export function FocusGeminiWindow() {
+  return window['go']['main']['App']['FocusGeminiWindow']();
+}
+
+export function ForkConversation(arg1, arg2) {
+  return window['go']['main']['App']['ForkConversation'](arg1, arg2);
 }
 
 export function GenerateToken() {
@@ -30,16 +54,64 @@ export function GetConversation(arg1) {
   return window['go']['main']['App']['GetConversation'](arg1);
 }
 
+export function GetHostStatus() {
+  return window['go']['main']['App']['GetHostStatus']();
+}
+
 export function GetSnapshot() {
   return window['go']['main']['App']['GetSnapshot']();
+}
+
+export function HideGeminiWindow() {
+  return window['go']['main']['App']['HideGeminiWindow']();
+}
+
+export function LaunchGeminiHost() {
+  return window['go']['main']['App']['LaunchGeminiHost']();
 }
 
 export function ListConversations(arg1) {
   return window['go']['main']['App']['ListConversations'](arg1);
 }
 
+export function ListProjectFiles(arg1, arg2) {
+  return window['go']['main']['App']['ListProjectFiles'](arg1, arg2);
+}
+
+export function PickAndImportCodeFolder() {
+  return window['go']['main']['App']['PickAndImportCodeFolder']();
+}
+
+export function PickAndUploadFiles() {
+  return window['go']['main']['App']['PickAndUploadFiles']();
+}
+
+export function QueryQuota() {
+  return window['go']['main']['App']['QueryQuota']();
+}
+
+export function ReconnectGeminiHost() {
+  return window['go']['main']['App']['ReconnectGeminiHost']();
+}
+
+export function RefreshHostMetadata() {
+  return window['go']['main']['App']['RefreshHostMetadata']();
+}
+
+export function RegenerateMessage(arg1) {
+  return window['go']['main']['App']['RegenerateMessage'](arg1);
+}
+
 export function RemoveProject(arg1) {
   return window['go']['main']['App']['RemoveProject'](arg1);
+}
+
+export function RenameConversation(arg1, arg2) {
+  return window['go']['main']['App']['RenameConversation'](arg1, arg2);
+}
+
+export function RenameProfile(arg1, arg2) {
+  return window['go']['main']['App']['RenameProfile'](arg1, arg2);
 }
 
 export function ResolveApproval(arg1, arg2) {
@@ -50,8 +122,16 @@ export function RestoreConversation(arg1) {
   return window['go']['main']['App']['RestoreConversation'](arg1);
 }
 
+export function SelectGeminiOption(arg1, arg2) {
+  return window['go']['main']['App']['SelectGeminiOption'](arg1, arg2);
+}
+
 export function SendChatMessage(arg1, arg2) {
   return window['go']['main']['App']['SendChatMessage'](arg1, arg2);
+}
+
+export function SetAutoHideHost(arg1) {
+  return window['go']['main']['App']['SetAutoHideHost'](arg1);
 }
 
 export function SetAutomationMode(arg1) {
@@ -62,6 +142,30 @@ export function SetToolCallLimit(arg1) {
   return window['go']['main']['App']['SetToolCallLimit'](arg1);
 }
 
+export function SignOutGemini() {
+  return window['go']['main']['App']['SignOutGemini']();
+}
+
+export function StopGeneration(arg1) {
+  return window['go']['main']['App']['StopGeneration'](arg1);
+}
+
+export function SwitchGeminiModel(arg1) {
+  return window['go']['main']['App']['SwitchGeminiModel'](arg1);
+}
+
+export function SwitchProfile(arg1) {
+  return window['go']['main']['App']['SwitchProfile'](arg1);
+}
+
 export function TidyConversations(arg1) {
   return window['go']['main']['App']['TidyConversations'](arg1);
+}
+
+export function ToggleGeminiWebTool(arg1) {
+  return window['go']['main']['App']['ToggleGeminiWebTool'](arg1);
+}
+
+export function UploadProjectFiles(arg1, arg2) {
+  return window['go']['main']['App']['UploadProjectFiles'](arg1, arg2);
 }

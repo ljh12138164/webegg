@@ -1,17 +1,20 @@
 :root {
     font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
-    color: #e8edf2;
-    background: #0b0f14;
+    color: #f3f3ef;
+    background: #0b0b0c;
     font-synthesis: none;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
 }
 
 * { box-sizing: border-box; }
-html { min-width: 320px; min-height: 100%; background: #0b0f14; }
+html { min-width: 320px; min-height: 100%; background: #0b0b0c; }
 body { min-width: 320px; min-height: 100vh; margin: 0; }
 button, input { font: inherit; }
-::selection { background: rgb(200 245 106 / 25%); color: #f4ffe5; }
+::selection { background: rgb(255 255 255 / 18%); color: #ffffff; }
 ::-webkit-scrollbar { width: 9px; height: 9px; }
-::-webkit-scrollbar-track { background: #0f151b; }
-::-webkit-scrollbar-thumb { border: 2px solid #0f151b; border-radius: 8px; background: #34414c; }
+::-webkit-scrollbar-track { background: #101012; }
+::-webkit-scrollbar-thumb { border: 2px solid #101012; border-radius: 8px; background: #2e2e34; }
+html[data-theme="light"] { background: #f4f4f0; }
+html[data-theme="light"] ::-webkit-scrollbar-track { background: #f4f4f0; }
+html[data-theme="light"] ::-webkit-scrollbar-thumb { border: 2px solid #f4f4f0; background: #c8c8be; }

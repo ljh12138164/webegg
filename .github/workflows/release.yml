@@ -59,13 +59,6 @@ jobs:
       - name: Test Go
         run: go test ./...
 
-      - name: Test extension
-        working-directory: extension
-        run: npm test
-
-      - name: Validate extension manifest
-        run: node -e "const m=require('./extension/manifest.json'); if(m.manifest_version!==3||!m.version) process.exit(1); console.log('Manifest',m.version)"
-
       - name: Build desktop application
         run: wails build -clean -o WebEgg.exe
 
@@ -79,15 +72,11 @@ jobs:
           Copy-Item CHANGELOG.md release/WebEgg/CHANGELOG.md
           Copy-Item CONTRIBUTING.md release/WebEgg/CONTRIBUTING.md
           Copy-Item SECURITY.md release/WebEgg/SECURITY.md
-          Copy-Item extension release/WebEgg/extension -Recurse
           Copy-Item docs release/WebEgg/docs -Recurse
           Compress-Archive -Path release/WebEgg/* -DestinationPath release/WebEgg-windows-amd64.zip -CompressionLevel Optimal
           Copy-Item build/bin/WebEgg.exe release/WebEgg.exe
-          $extensionVersion = node -p "require('./extension/manifest.json').version"
-          Compress-Archive -Path extension -DestinationPath "release/WebEgg-extension-$extensionVersion.zip" -CompressionLevel Optimal
           Get-FileHash release/WebEgg-windows-amd64.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  WebEgg-windows-amd64.zip" } | Set-Content release/SHA256SUMS.txt
           Get-FileHash release/WebEgg.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  WebEgg.exe" } | Add-Content release/SHA256SUMS.txt
-          Get-FileHash "release/WebEgg-extension-$extensionVersion.zip" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  WebEgg-extension-$extensionVersion.zip" } | Add-Content release/SHA256SUMS.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -108,5 +97,4 @@ jobs:
           files: |
             release/WebEgg-windows-amd64.zip
             release/WebEgg.exe
-            release/WebEgg-extension-*.zip
             release/SHA256SUMS.txt

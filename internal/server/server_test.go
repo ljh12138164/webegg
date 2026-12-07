@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"webegg-next/internal/auth"
-	bridgepkg "webegg-next/internal/bridge"
-	chatpkg "webegg-next/internal/chat"
 	"webegg-next/internal/config"
 )
 
@@ -200,97 +198,6 @@ func TestMCPServesProgrammingTools(t *testing.T) {
 
 }
 
-func TestBridgeEndpoints(t *testing.T) {
-	chatStore, err := chatpkg.Open(filepath.Join(t.TempDir(), "chats.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	conversation, err := chatStore.Create("proj_1", "gemini")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chatBridge := bridgepkg.New(chatStore)
-	command, err := chatBridge.Send(conversation.ID, "读取项目")
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, hash, err := auth.GenerateToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := New("127.0.0.1:0", func() string { return hash })
-	server.SetChatBridge(chatBridge)
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close(context.Background())
-
-	bridgeRequest, err := http.NewRequest(http.MethodGet, "http://"+server.Address()+"/api/bridge/commands?provider=gemini", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bridgeRequest.Header.Set("Authorization", "Bearer "+token)
-	response, err := http.DefaultClient.Do(bridgeRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertStatus(t, response, http.StatusOK)
-	if body := readBody(t, response); !strings.Contains(body, command.ID) || !strings.Contains(body, "读取项目") {
-		t.Fatalf("bridge command was not exposed: %s", body)
-	}
-	eventBody := strings.NewReader(`{"type":"assistant.done","commandId":"` + command.ID + `","text":"完成"}`)
-	eventRequest, err := http.NewRequest(http.MethodPost, "http://"+server.Address()+"/api/bridge/events", eventBody)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eventRequest.Header.Set("Authorization", "Bearer "+token)
-	eventRequest.Header.Set("Content-Type", "application/json")
-	response, err = http.DefaultClient.Do(eventRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertStatus(t, response, http.StatusOK)
-	response.Body.Close()
-	updated, err := chatStore.Get(conversation.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.Messages[len(updated.Messages)-1].Content != "完成" {
-		t.Fatalf("assistant event did not update local chat: %#v", updated.Messages)
-	}
-}
-
-func TestBridgeEmptyPollRecordsProviderHeartbeat(t *testing.T) {
-	chatStore, err := chatpkg.Open(filepath.Join(t.TempDir(), "chats.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, hash, err := auth.GenerateToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := New("127.0.0.1:0", func() string { return hash })
-	server.SetChatBridge(bridgepkg.New(chatStore))
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close(context.Background())
-	request, err := http.NewRequest(http.MethodGet, "http://"+server.Address()+"/api/bridge/commands?provider=gemini", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertStatus(t, response, http.StatusOK)
-	response.Body.Close()
-	if server.ProviderLastSeen().IsZero() {
-		t.Fatal("an empty bridge poll must still count as an adapter heartbeat")
-	}
-}
-
 func startTestServer(t *testing.T, hash string) *Server {
 	t.Helper()
 	server := New("127.0.0.1:0", func() string { return hash })
@@ -383,4 +290,29 @@ func readBody(t *testing.T, response *http.Response) string {
 		t.Fatal(err)
 	}
 	return string(body)
+}
+
+func TestServerAutoSelectsNextPortWhenBusy(t *testing.T) {
+	first := startTestServer(t, "")
+	second := New(first.Address(), func() string { return "" })
+	if err := second.Start(); err != nil {
+		t.Fatalf("expected second server to find next free port when %s is busy: %v", first.Address(), err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = second.Close(ctx)
+	})
+	if second.Address() == first.Address() {
+		t.Fatalf("second server reused busy address %s", first.Address())
+	}
+	resp, err := http.Get("http://" + second.Address() + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, resp, http.StatusOK)
+	body := readBody(t, resp)
+	if !strings.Contains(body, second.MCPURL()) {
+		t.Fatalf("expected health body to reflect reassigned url %q, got %s", second.MCPURL(), body)
+	}
 }

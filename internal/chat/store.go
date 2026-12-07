@@ -16,15 +16,25 @@ import (
 
 var ErrConversationNotFound = errors.New("会话不存在")
 
+type PromptOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
 type Message struct {
-	ID        string         `json:"id"`
-	Role      string         `json:"role"`
-	Content   string         `json:"content"`
-	Status    string         `json:"status"`
-	CreatedAt time.Time      `json:"createdAt"`
-	Tool      string         `json:"tool,omitempty"`
-	Arguments map[string]any `json:"arguments,omitempty"`
-	Result    any            `json:"result,omitempty"`
+	ID           string         `json:"id"`
+	Role         string         `json:"role"`
+	Content      string         `json:"content"`
+	Thought      string         `json:"thought,omitempty"`
+	Options      []PromptOption `json:"options,omitempty"`
+	Attachments  []string       `json:"attachments,omitempty"`
+	Status       string         `json:"status"`
+	CreatedAt    time.Time      `json:"createdAt"`
+	Model        string         `json:"model,omitempty"`
+	AccountEmail string         `json:"accountEmail,omitempty"`
+	Tool         string         `json:"tool,omitempty"`
+	Arguments    map[string]any `json:"arguments,omitempty"`
+	Result       any            `json:"result,omitempty"`
 }
 
 type Conversation struct {
@@ -32,6 +42,8 @@ type Conversation struct {
 	ProjectID   string    `json:"projectId"`
 	Provider    string    `json:"provider"`
 	Title       string    `json:"title"`
+	Model       string    `json:"model,omitempty"`
+	GeminiURL   string    `json:"geminiUrl,omitempty"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 	Archived    bool      `json:"archived,omitempty"`
@@ -44,6 +56,7 @@ type Summary struct {
 	ProjectID string    `json:"projectId"`
 	Provider  string    `json:"provider"`
 	Title     string    `json:"title"`
+	Model     string    `json:"model,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	Archived  bool      `json:"archived"`
 }
@@ -85,7 +98,7 @@ func (s *Store) List(projectID string) List {
 		if conversation.ProjectID != projectID {
 			continue
 		}
-		summary := Summary{ID: conversation.ID, ProjectID: conversation.ProjectID, Provider: conversation.Provider, Title: conversation.Title, UpdatedAt: conversation.UpdatedAt, Archived: conversation.Archived}
+		summary := Summary{ID: conversation.ID, ProjectID: conversation.ProjectID, Provider: conversation.Provider, Title: conversation.Title, Model: conversation.Model, UpdatedAt: conversation.UpdatedAt, Archived: conversation.Archived}
 		if conversation.Archived {
 			result.Archived = append(result.Archived, summary)
 		} else {
@@ -149,8 +162,298 @@ func (s *Store) Restore(id string) (Conversation, error) {
 	restored.UpdatedAt = now
 	restored.Archived = false
 	restored.Initialized = false
+	restored.GeminiURL = ""
 	s.Conversations = append(s.Conversations, restored)
 	return restored, s.saveLocked()
+}
+
+func (s *Store) Rename(id, title string) (Conversation, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return Conversation{}, errors.New("会话标题不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(id)
+	if !ok {
+		return Conversation{}, ErrConversationNotFound
+	}
+	s.Conversations[index].Title = conversationTitle(title)
+	s.Conversations[index].UpdatedAt = time.Now().UTC()
+	if err := s.saveLocked(); err != nil {
+		return Conversation{}, err
+	}
+	return cloneConversation(s.Conversations[index]), nil
+}
+
+func (s *Store) Fork(id, upToMessageID string) (Conversation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	original, _, ok := s.getLocked(id)
+	if !ok {
+		return Conversation{}, ErrConversationNotFound
+	}
+	cut := len(original.Messages)
+	if upToMessageID != "" {
+		for i, msg := range original.Messages {
+			if msg.ID == upToMessageID {
+				cut = i + 1
+				break
+			}
+		}
+	}
+	now := time.Now().UTC()
+	forked := cloneConversation(original)
+	forked.ID = "chat_" + randomID()
+	forked.Title = strings.TrimSuffix(original.Title, " · 分支") + " · 分支"
+	forked.CreatedAt = now
+	forked.UpdatedAt = now
+	forked.Archived = false
+	forked.Initialized = false
+	forked.GeminiURL = ""
+	if cut < len(forked.Messages) {
+		forked.Messages = forked.Messages[:cut]
+	}
+	s.Conversations = append(s.Conversations, forked)
+	if err := s.saveLocked(); err != nil {
+		return Conversation{}, err
+	}
+	return cloneConversation(forked), nil
+}
+
+func (s *Store) SetGeminiSession(conversationID, geminiURL, model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(conversationID)
+	if !ok {
+		return ErrConversationNotFound
+	}
+	changed := false
+	if geminiURL != "" && s.Conversations[index].GeminiURL != geminiURL {
+		s.Conversations[index].GeminiURL = geminiURL
+		changed = true
+	}
+	if model != "" && s.Conversations[index].Model != model {
+		s.Conversations[index].Model = model
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) SetAssistantMeta(conversationID, model, accountEmail string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	conversation, index, ok := s.getLocked(conversationID)
+	if !ok {
+		return ErrConversationNotFound
+	}
+	changed := false
+	if model != "" && s.Conversations[index].Model != model {
+		s.Conversations[index].Model = model
+		changed = true
+	}
+	for i := len(conversation.Messages) - 1; i >= 0; i-- {
+		if conversation.Messages[i].Role == "assistant" && conversation.Messages[i].Status != "complete" {
+			if model != "" && conversation.Messages[i].Model != model {
+				conversation.Messages[i].Model = model
+				changed = true
+			}
+			if accountEmail != "" && conversation.Messages[i].AccountEmail != accountEmail {
+				conversation.Messages[i].AccountEmail = accountEmail
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) SetAssistantExtras(conversationID, thought string, options []PromptOption) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	conversation, index, ok := s.getLocked(conversationID)
+	if !ok {
+		return ErrConversationNotFound
+	}
+	targetIdx := -1
+	for i := len(conversation.Messages) - 1; i >= 0; i-- {
+		if conversation.Messages[i].Role == "assistant" {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return nil
+	}
+	msg := &s.Conversations[index].Messages[targetIdx]
+	changed := false
+	if thought != "" && msg.Thought != thought {
+		msg.Thought = thought
+		changed = true
+	}
+	if options != nil && !promptOptionsEqual(msg.Options, options) {
+		copied := make([]PromptOption, len(options))
+		copy(copied, options)
+		msg.Options = copied
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) ClearConversationOptions(conversationID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(conversationID)
+	if !ok {
+		return ErrConversationNotFound
+	}
+	changed := false
+	for i := range s.Conversations[index].Messages {
+		if len(s.Conversations[index].Messages[i].Options) > 0 {
+			s.Conversations[index].Messages[i].Options = nil
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) SetLatestUserAttachments(conversationID string, attachments []string) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(conversationID)
+	if !ok {
+		return ErrConversationNotFound
+	}
+	for i := len(s.Conversations[index].Messages) - 1; i >= 0; i-- {
+		if s.Conversations[index].Messages[i].Role == "user" {
+			copied := make([]string, len(attachments))
+			copy(copied, attachments)
+			s.Conversations[index].Messages[i].Attachments = copied
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+func promptOptionsEqual(a, b []PromptOption) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) EditUserMessage(conversationID, messageID, newContent string) (Conversation, error) {
+	newContent = strings.TrimSpace(newContent)
+	if newContent == "" {
+		return Conversation{}, errors.New("消息不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(conversationID)
+	if !ok || s.Conversations[index].Archived {
+		return Conversation{}, ErrConversationNotFound
+	}
+	msgs := s.Conversations[index].Messages
+	targetIdx := -1
+	for i, msg := range msgs {
+		if msg.ID == messageID && msg.Role == "user" {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return Conversation{}, errors.New("未找到要编辑的用户消息")
+	}
+	msgs[targetIdx].Content = newContent
+	msgs[targetIdx].CreatedAt = time.Now().UTC()
+	kept := append([]Message(nil), msgs[:targetIdx+1]...)
+	kept = append(kept, Message{ID: "msg_" + randomID(), Role: "assistant", Status: "queued", CreatedAt: time.Now().UTC()})
+	s.Conversations[index].Messages = kept
+	s.Conversations[index].UpdatedAt = time.Now().UTC()
+	if err := s.saveLocked(); err != nil {
+		return Conversation{}, err
+	}
+	return cloneConversation(s.Conversations[index]), nil
+}
+
+func (s *Store) PrepareRegenerate(conversationID string) (string, Conversation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(conversationID)
+	if !ok || s.Conversations[index].Archived {
+		return "", Conversation{}, ErrConversationNotFound
+	}
+	msgs := s.Conversations[index].Messages
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+	if lastUserIdx < 0 {
+		return "", Conversation{}, errors.New("没有可重新生成的用户消息")
+	}
+	prompt := msgs[lastUserIdx].Content
+	kept := append([]Message(nil), msgs[:lastUserIdx+1]...)
+	kept = append(kept, Message{ID: "msg_" + randomID(), Role: "assistant", Status: "queued", CreatedAt: time.Now().UTC()})
+	s.Conversations[index].Messages = kept
+	s.Conversations[index].UpdatedAt = time.Now().UTC()
+	if err := s.saveLocked(); err != nil {
+		return "", Conversation{}, err
+	}
+	return prompt, cloneConversation(s.Conversations[index]), nil
+}
+
+func (s *Store) CancelActive(conversationID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, index, ok := s.getLocked(conversationID)
+	if !ok {
+		return ErrConversationNotFound
+	}
+	changed := false
+	for i := range s.Conversations[index].Messages {
+		msg := &s.Conversations[index].Messages[i]
+		if msg.Role == "assistant" && (msg.Status == "queued" || msg.Status == "running") {
+			if strings.TrimSpace(msg.Content) != "" {
+				msg.Status = "complete"
+			} else {
+				msg.Status = "error"
+				msg.Content = "已手动停止生成。"
+			}
+			changed = true
+		} else if msg.Role == "tool" && msg.Status == "running" {
+			msg.Status = "complete"
+			msg.Result = map[string]any{"ok": false, "error": map[string]string{"code": "CANCELLED", "message": "用户已停止当前生成"}}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	s.Conversations[index].UpdatedAt = time.Now().UTC()
+	return s.saveLocked()
 }
 
 func (s *Store) AddUserMessage(conversationID, content string) (Message, error) {
@@ -353,14 +656,44 @@ type DayUsage struct {
 	ToolCalls int    `json:"toolCalls"`
 }
 
+type ModelUsage struct {
+	Model           string `json:"model"`
+	Messages        int    `json:"messages"`
+	ToolCalls       int    `json:"toolCalls"`
+	PromptChars     int    `json:"promptChars"`
+	ResponseChars   int    `json:"responseChars"`
+	EstimatedTokens int    `json:"estimatedTokens"`
+	Errors          int    `json:"errors"`
+}
+
+type AccountUsage struct {
+	AccountEmail    string `json:"accountEmail"`
+	Messages3h      int    `json:"messages3h"`
+	Messages24h     int    `json:"messages24h"`
+	Messages7d      int    `json:"messages7d"`
+	ToolCalls24h    int    `json:"toolCalls24h"`
+	Tokens24h       int    `json:"tokens24h"`
+	Errors24h       int    `json:"errors24h"`
+	TotalMessages   int    `json:"totalMessages"`
+	EstimatedTokens int    `json:"estimatedTokens"`
+	chars24h        int
+	totalChars      int
+}
+
 type Usage struct {
-	Conversations int             `json:"conversations"`
-	ArchivedCount int             `json:"archivedCount"`
-	Messages      int             `json:"messages"`
-	ToolCalls     int             `json:"toolCalls"`
-	Tools         []ToolUsage     `json:"tools"`
-	Categories    []CategoryUsage `json:"categories"`
-	Days          []DayUsage      `json:"days"`
+	Conversations   int             `json:"conversations"`
+	ArchivedCount   int             `json:"archivedCount"`
+	Messages        int             `json:"messages"`
+	ToolCalls       int             `json:"toolCalls"`
+	PromptChars     int             `json:"promptChars"`
+	ResponseChars   int             `json:"responseChars"`
+	EstimatedTokens int             `json:"estimatedTokens"`
+	ErrorCount      int             `json:"errorCount"`
+	Tools           []ToolUsage     `json:"tools"`
+	Categories      []CategoryUsage `json:"categories"`
+	Days            []DayUsage      `json:"days"`
+	Models          []ModelUsage    `json:"models"`
+	Accounts        []AccountUsage  `json:"accounts"`
 }
 
 func (s *Store) Usage(days int) Usage {
@@ -369,7 +702,13 @@ func (s *Store) Usage(days int) Usage {
 	if days < 1 {
 		days = 7
 	}
-	usage := Usage{Tools: make([]ToolUsage, 0), Categories: make([]CategoryUsage, 0), Days: make([]DayUsage, 0)}
+	usage := Usage{
+		Tools:      make([]ToolUsage, 0),
+		Categories: make([]CategoryUsage, 0),
+		Days:       make([]DayUsage, 0),
+		Models:     make([]ModelUsage, 0),
+		Accounts:   make([]AccountUsage, 0),
+	}
 	now := time.Now().UTC()
 	dayIndex := make(map[string]int, days)
 	for offset := days - 1; offset >= 0; offset-- {
@@ -379,22 +718,68 @@ func (s *Store) Usage(days int) Usage {
 	}
 	toolCounts := make(map[string]int)
 	categoryCounts := make(map[string]int)
-	categoryNames := make(map[string]string)
+	modelStats := make(map[string]*ModelUsage)
+	accountStats := make(map[string]*AccountUsage)
+	getModelStat := func(modelName string) *ModelUsage {
+		if strings.TrimSpace(modelName) == "" {
+			modelName = "未标记模型"
+		}
+		stat, ok := modelStats[modelName]
+		if !ok {
+			stat = &ModelUsage{Model: modelName}
+			modelStats[modelName] = stat
+		}
+		return stat
+	}
+	getAccountStat := func(email string) *AccountUsage {
+		email = strings.TrimSpace(email)
+		if email == "" {
+			email = "未识别账号"
+		}
+		stat, ok := accountStats[email]
+		if !ok {
+			stat = &AccountUsage{AccountEmail: email}
+			accountStats[email] = stat
+		}
+		return stat
+	}
+
 	for _, conversation := range s.Conversations {
 		if conversation.Archived {
 			usage.ArchivedCount++
 			continue
 		}
 		usage.Conversations++
+		convModel := conversation.Model
+		convAccount := ""
+		for _, msg := range conversation.Messages {
+			if msg.AccountEmail != "" {
+				convAccount = msg.AccountEmail
+			}
+		}
 		for _, message := range conversation.Messages {
 			date := message.CreatedAt.UTC().Format("2006-01-02")
 			index, ok := dayIndex[date]
+			age := now.Sub(message.CreatedAt.UTC())
+			msgModel := message.Model
+			if msgModel == "" {
+				msgModel = convModel
+			}
+			msgAccount := message.AccountEmail
+			if msgAccount == "" {
+				msgAccount = convAccount
+			}
+			accStat := getAccountStat(msgAccount)
 			if message.Role == "tool" {
 				usage.ToolCalls++
 				toolCounts[message.Tool]++
 				category := toolCategory(message.Tool)
-				categoryNames[category] = category
 				categoryCounts[category]++
+				stat := getModelStat(msgModel)
+				stat.ToolCalls++
+				if age <= 24*time.Hour {
+					accStat.ToolCalls24h++
+				}
 				if ok {
 					usage.Days[index].ToolCalls++
 				}
@@ -402,12 +787,63 @@ func (s *Store) Usage(days int) Usage {
 			}
 			if message.Role == "user" || message.Role == "assistant" {
 				usage.Messages++
+				charCount := len([]rune(message.Content))
+				stat := getModelStat(msgModel)
+				stat.Messages++
+				accStat.TotalMessages++
+				accStat.totalChars += charCount
+				if age <= 3*time.Hour {
+					accStat.Messages3h++
+				}
+				if age <= 24*time.Hour {
+					accStat.Messages24h++
+					accStat.chars24h += charCount
+				}
+				if age <= 7*24*time.Hour {
+					accStat.Messages7d++
+				}
+				if message.Role == "user" {
+					usage.PromptChars += charCount
+					stat.PromptChars += charCount
+				} else {
+					usage.ResponseChars += charCount
+					stat.ResponseChars += charCount
+					if message.Status == "error" {
+						usage.ErrorCount++
+						stat.Errors++
+						if age <= 24*time.Hour {
+							accStat.Errors24h++
+						}
+					}
+				}
 				if ok {
 					usage.Days[index].Messages++
 				}
 			}
 		}
 	}
+	usage.EstimatedTokens = estimateTokenCount(usage.PromptChars + usage.ResponseChars)
+	for _, stat := range modelStats {
+		stat.EstimatedTokens = estimateTokenCount(stat.PromptChars + stat.ResponseChars)
+		usage.Models = append(usage.Models, *stat)
+	}
+	sort.Slice(usage.Models, func(i, j int) bool {
+		if usage.Models[i].Messages == usage.Models[j].Messages {
+			return usage.Models[i].Model < usage.Models[j].Model
+		}
+		return usage.Models[i].Messages > usage.Models[j].Messages
+	})
+	for _, stat := range accountStats {
+		stat.Tokens24h = estimateTokenCount(stat.chars24h)
+		stat.EstimatedTokens = estimateTokenCount(stat.totalChars)
+		usage.Accounts = append(usage.Accounts, *stat)
+	}
+	sort.Slice(usage.Accounts, func(i, j int) bool {
+		if usage.Accounts[i].TotalMessages == usage.Accounts[j].TotalMessages {
+			return usage.Accounts[i].AccountEmail < usage.Accounts[j].AccountEmail
+		}
+		return usage.Accounts[i].TotalMessages > usage.Accounts[j].TotalMessages
+	})
 	for name, count := range toolCounts {
 		usage.Tools = append(usage.Tools, ToolUsage{Name: name, Category: toolCategory(name), Count: count})
 	}
@@ -422,6 +858,31 @@ func (s *Store) Usage(days int) Usage {
 	})
 	sort.Slice(usage.Categories, func(i, j int) bool { return usage.Categories[i].Count > usage.Categories[j].Count })
 	return usage
+}
+
+func (s *Store) AccountWindowUsage(accountEmail string) AccountUsage {
+	target := strings.TrimSpace(accountEmail)
+	if target == "" {
+		target = "未识别账号"
+	}
+	usage := s.Usage(7)
+	for _, acc := range usage.Accounts {
+		if strings.EqualFold(acc.AccountEmail, target) {
+			return acc
+		}
+	}
+	return AccountUsage{AccountEmail: target}
+}
+
+func estimateTokenCount(chars int) int {
+	if chars <= 0 {
+		return 0
+	}
+	tokens := (chars + 2) / 3
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
 }
 
 func toolCategory(tool string) string {

@@ -1,9 +1,0 @@
-﻿{
-  "name": "webegg-extension",
-  "version": "0.9.8",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "test": "node --test tests/*.test.js"
-  }
-}

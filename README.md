@@ -7,11 +7,11 @@
 [![Stars](https://img.shields.io/github/stars/ooyyh/webegg?style=flat)](https://github.com/ooyyh/webegg/stargazers)
 [![Last Commit](https://img.shields.io/github/last-commit/ooyyh/webegg)](https://github.com/ooyyh/webegg/commits/main)
 <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA-FFB003?style=flat-square" alt="LINUX DO 社区" /></a>
-WebEgg 是一个 **Wails + Go + React + Manifest V3** 的本地 AI 控制面。它通过浏览器插件驱动 Gemini 网页端，在本地执行真实的文件、目录、搜索、Git、Shell 和后台进程工具，并把对话与工具结果全部渲染在桌面端。
+WebEgg 是一个 **Wails + Go + React + 原生 CDP** 的本地 AI 控制面。它通过拉起本机正版 Chrome/Edge（`--app` 独立应用模式 + 独立 Profile），由 Go 后端直接通过原生 Chrome DevTools Protocol (CDP) 驱动 Gemini 网页端，在本地执行真实的文件、目录、搜索、Git、Shell 和后台进程工具，并把对话与工具结果全部渲染在桌面端。
 
 当前版本：`0.9.8`
 
-> 不注入 Gemini 页面 UI，不依赖第三方 API Key。浏览器只是网页 AI 传输适配器，聊天与项目数据留在本机。
+> 零浏览器扩展、无需第三方 API Key。本机正版 Chrome/Edge 通过独立 Profile 持久保留 Google 登录态，避开自动化风控。
 
 ![WebEgg 本地对话工作区](docs/images/chat.png)
 
@@ -21,10 +21,10 @@ WebEgg 是一个 **Wails + Go + React + Manifest V3** 的本地 AI 控制面。�
 Wails 本地聊天
       │ 任务入队
       ▼
-Go 本地 Bridge ──► Chrome 扩展 ──► Gemini 网页对话
-      ▲                                  │
-      │ 事件/工具结果                     │ 工具块
-      └──────── MCP 工具执行 ◄────────────┘
+Go Bridge ──► 原生 CDP (127.0.0.1:<port>) ──► 本机 Chrome/Edge (--app Gemini)
+      ▲                                                  │
+      │ 流式回复 / 工具块                                 │ __webeggEmit
+      └──────── 进程内 MCP 工具执行 ◄────────────────────┘
              文件 / 目录 / Git / Shell / 进程
 ```
 
@@ -62,15 +62,11 @@ Go 本地 Bridge ──► Chrome 扩展 ──► Gemini 网页对话
 
 首次启动后保留桌面端窗口或让它正常运行。
 
-### 第 2 步：加载浏览器扩展
+### 第 2 步：启动 Gemini 宿主并完成一次登录
 
-1. 打开 `chrome://extensions/`（Edge 为 `edge://extensions/`）。
-2. 开启右上角「开发者模式」。
-3. 点击「加载已解压的扩展程序」。
-4. 选择 Release 包中的 `extension` 目录，或源码仓库的 `extension/` 目录。
-5. 将 **WebEgg Monochrome** 固定到浏览器工具栏。
-
-当前没有 Chrome Web Store 版本，必须通过开发者模式加载。
+1. 在 WebEgg 桌面端右上角或「连接」页点击 **「启动 Gemini 窗口」**。
+2. WebEgg 会自动探测本机 Chrome（找不到则回退 Edge），以 `--app=https://gemini.google.com/app` 和独立目录 `%LOCALAPPDATA%\WebEgg\gemini-cdp-profile` 启动独立窗口。
+3. 首次使用若停留在 Google 登录页（状态显示为「等待登录 Google」），请在弹出的窗口内完成登录；此后关闭重开会持久保留免登录态并自动热重连。
 
 ### 第 3 步：授权项目
 
@@ -81,19 +77,9 @@ Go 本地 Bridge ──► Chrome 扩展 ──► Gemini 网页对话
    - **需批准**：写入、删除、Shell、后台进程需桌面确认。
    - **全自动**：工具自动执行，适合完全信任的项目。
 
-### 第 4 步：生成并配置连接令牌
+### 第 4 步：（可选）外部 MCP 调试令牌
 
-1. 打开「连接」。
-2. 点击「生成令牌」。
-3. 立即复制 `we_...` 令牌。明文只显示一次。
-4. 打开浏览器中的 WebEgg 扩展弹窗。
-5. 填写：
-   - MCP 地址：`http://127.0.0.1:8787/mcp`
-   - 连接令牌：刚才生成的 `we_...`
-6. 点击「保存并检测连接」。
-7. 打开 Gemini 页面并刷新一次。
-
-插件令牌只保存在扩展私有存储中，不会传入 Gemini 页面。
+内置 CDP 宿主直接通过进程内 MCP 通信，无需配置令牌。如需使用外部 MCP 客户端调试 `http://127.0.0.1:8787/mcp`，可在「连接」页点击「生成令牌」复制 `we_...`。
 
 ### 第 5 步：新建会话并开始任务
 
@@ -105,7 +91,7 @@ Go 本地 Bridge ──► Chrome 扩展 ──► Gemini 网页对话
    - 驱动 Gemini 新建网页对话
    - 注入工具协议
    - 执行项目环境初始化
-5. 看到「适配器在线」后，在底部输入任务。
+5. 看到「Gemini 已就绪」后，在底部输入任务。
 
 可以尝试：
 
@@ -142,11 +128,7 @@ Go 本地 Bridge ──► Chrome 扩展 ──► Gemini 网页对话
 
 1. 关闭旧 WebEgg 进程。
 2. 下载并解压最新 Release。
-3. 启动新 `WebEgg.exe`。
-4. 在扩展管理页点击「重新加载」。
-5. 刷新 Gemini 页面。
-
-扩展权限或后台脚本更新后，必须重新加载扩展并刷新网页。
+3. 启动新 `WebEgg.exe`，点击「重连」即可直接热附着已打开的 Gemini 窗口。
 
 ---
 
@@ -154,14 +136,12 @@ Go 本地 Bridge ──► Chrome 扩展 ──► Gemini 网页对话
 
 | 现象 | 处理 |
 |---|---|
-| 一直显示“等待插件” | 确认 Gemini 标签页打开；重新加载扩展；刷新 Gemini；检查扩展是否启用了新版本 |
-| 扩展显示已连接但适配器离线 | 插件后台可达，但 Gemini 内容脚本未运行；刷新 Gemini 页面 |
-| 新建会话后没有自动初始化 | 确认至少有一个 Gemini 标签页；查看扩展是否有 alarms/scripting 权限 |
-| 任务停在排队/运行中 | 重启 WebEgg 会标记中断；任务租约允许另一个在线 Gemini 标签页重新领取 |
+| 提示“等待登录 Google” | 点击「呼出窗口」并在真实浏览器窗口内完成 Google 登录，完成后自动附着 |
+| 窗口已开但显示宿主未启动 | 点击顶部或连接页的「重连」按钮热附着旧窗口 |
+| 调试端口 15 秒未就绪 | 检查是否已有占用相同 `gemini-cdp-profile` 的异常进程，关闭后重新点击「启动 Gemini 窗口」 |
+| 任务停在排队/运行中 | 重启 WebEgg 会标记中断；确认 Gemini 窗口仍打开后重新发送 |
 | 开发服务器启动后消失 | 使用 `webegg_shell_start`，再用 `webegg_process_logs` 验证监听地址 |
 | 文件写入提示冲突 | 重新读取文件获取最新 hash，再带 `expectedHash` 写入 |
-| UI 还是旧版 | 确认加载的是本仓库 `extension/` 或最新 Release，而不是旧目录；重新加载并刷新页面 |
-| 插件领不到任务 | 检查扩展设置中的地址和令牌；在「连接」页重新生成令牌后同步更新插件 |
 
 更多排查见 [开发与测试](docs/DEVELOPMENT.md)。
 
@@ -215,10 +195,6 @@ wails dev
 go test ./...
 go vet ./...
 
-cd extension
-npm test
-cd ..
-
 cd frontend
 npm run build
 cd ..
@@ -256,17 +232,18 @@ git push origin v0.9.8
 
 ```text
 webegg/
-├── app.go, main.go          # Wails、桌面 API、执行模式和审批
+├── app.go, main.go          # Wails、桌面 API、宿主控制与审批
 ├── internal/
 │   ├── approval/            # 参数绑定的一次性审批
 │   ├── auth/                # 随机令牌与哈希校验
-│   ├── bridge/              # 网页命令队列、租约与会话上下文
+│   ├── bridge/              # Go 协议编排、工具解析循环与嵌入式 thin bridge.js
+│   ├── cdp/                 # 原生 WebSocket CDP 客户端与会话状态机
 │   ├── chat/                # 项目会话、消息、工具历史与归档恢复
 │   ├── config/              # 项目、配置、执行模式和状态目录
-│   ├── server/              # loopback HTTP、MCP 与桥接端点
+│   ├── host/                # Chrome/Edge --app 启动器、热重连与 Win32 窗口控制
+│   ├── server/              # loopback HTTP、进程内与外部 MCP 服务
 │   └── tools/               # 文件、搜索、Git、Shell、后台进程
 ├── frontend/                # React 桌面控制中心
-├── extension/               # 无 UI 注入的 Gemini 后台传输适配器
 ├── docs/                    # 架构、工具和开发文档
 └── .github/workflows/       # CI 与自动 Release
 ```

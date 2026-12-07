@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +17,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"webegg-next/internal/approval"
 	"webegg-next/internal/auth"
-	"webegg-next/internal/bridge"
 	"webegg-next/internal/config"
 	"webegg-next/internal/tools"
 )
@@ -36,15 +36,14 @@ type Server struct {
 
 	contactMu         sync.RWMutex
 	extensionLastSeen time.Time
-	providerLastSeen  time.Time
 	activityMu        sync.RWMutex
 	lastTool          string
 	lastToolAt        time.Time
 
 	approvals   *approval.Manager
 	toolService *tools.Service
+	mcpServer   *mcp.Server
 	store       *config.Store
-	chatBridge  *bridge.Bridge
 }
 
 func New(address string, tokenHash func() string, stores ...*config.Store) *Server {
@@ -54,11 +53,18 @@ func New(address string, tokenHash func() string, stores ...*config.Store) *Serv
 		server.approvals = approval.NewManager()
 		server.toolService = tools.NewService(stores[0], server.approvals)
 	}
+	mcpServer := mcp.NewServer(
+		&mcp.Implementation{Name: "webegg", Title: "WebEgg", Version: Version},
+		&mcp.ServerOptions{
+			Capabilities:              &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			SupportedProtocolVersions: []string{ProtocolVersion},
+		},
+	)
+	if server.toolService != nil {
+		server.toolService.Register(mcpServer)
+	}
+	server.mcpServer = mcpServer
 	return server
-}
-
-func (s *Server) SetChatBridge(chatBridge *bridge.Bridge) {
-	s.chatBridge = chatBridge
 }
 
 func (s *Server) Start() error {
@@ -68,23 +74,13 @@ func (s *Server) Start() error {
 		return errors.New("本地服务已启动")
 	}
 
-	listener, err := net.Listen("tcp", s.address)
+	listener, err := listenAvailable(s.address)
 	if err != nil {
 		return fmt.Errorf("启动本地服务: %w", err)
 	}
 
-	mcpServer := mcp.NewServer(
-		&mcp.Implementation{Name: "webegg", Title: "WebEgg", Version: Version},
-		&mcp.ServerOptions{
-			Capabilities:              &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-			SupportedProtocolVersions: []string{ProtocolVersion},
-		},
-	)
-	if s.toolService != nil {
-		s.toolService.Register(mcpServer)
-	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(
-		func(*http.Request) *mcp.Server { return mcpServer },
+		func(*http.Request) *mcp.Server { return s.mcpServer },
 		&mcp.StreamableHTTPOptions{
 			Stateless:                    true,
 			JSONResponse:                 true,
@@ -99,10 +95,6 @@ func (s *Server) Start() error {
 	if s.approvals != nil {
 		mux.Handle("GET /api/approval-status", s.localOnly(s.authorized(http.HandlerFunc(s.handleApprovalStatus))))
 		mux.Handle("GET /api/client-config", s.localOnly(s.authorized(http.HandlerFunc(s.handleClientConfig))))
-	}
-	if s.chatBridge != nil {
-		mux.Handle("GET /api/bridge/commands", s.localOnly(s.authorized(http.HandlerFunc(s.handleBridgeNext))))
-		mux.Handle("POST /api/bridge/events", s.localOnly(s.authorized(http.HandlerFunc(s.handleBridgeEvent))))
 	}
 
 	s.listener = listener
@@ -161,22 +153,18 @@ func (s *Server) ExtensionLastSeen() time.Time {
 	return s.extensionLastSeen
 }
 
-func (s *Server) ProviderLastSeen() time.Time {
-	s.contactMu.RLock()
-	defer s.contactMu.RUnlock()
-	return s.providerLastSeen
-}
-
 func (s *Server) recordExtensionContact() {
 	s.contactMu.Lock()
 	s.extensionLastSeen = time.Now().UTC()
 	s.contactMu.Unlock()
 }
 
-func (s *Server) recordProviderContact() {
-	s.contactMu.Lock()
-	s.providerLastSeen = time.Now().UTC()
-	s.contactMu.Unlock()
+func (s *Server) Approvals() *approval.Manager {
+	return s.approvals
+}
+
+func (s *Server) RecordToolActivity(tool string) {
+	s.recordToolActivity(tool)
 }
 
 func (s *Server) ToolCount() int {
@@ -211,32 +199,6 @@ func (s *Server) ResolveApproval(id string, approved bool) error {
 		return approval.ErrNotFound
 	}
 	return s.approvals.Resolve(id, approved)
-}
-
-func (s *Server) handleBridgeNext(writer http.ResponseWriter, request *http.Request) {
-	provider := request.URL.Query().Get("provider")
-	if provider != "gemini" {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported_provider"})
-		return
-	}
-	s.recordProviderContact()
-	command := s.chatBridge.Next(provider, request.URL.Query().Get("activeCommandId"))
-	writeJSON(writer, http.StatusOK, map[string]any{"command": command})
-}
-
-func (s *Server) handleBridgeEvent(writer http.ResponseWriter, request *http.Request) {
-	request.Body = http.MaxBytesReader(writer, request.Body, 10<<20)
-	var event bridge.Event
-	decoder := json.NewDecoder(request.Body)
-	if err := decoder.Decode(&event); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_event"})
-		return
-	}
-	if err := s.chatBridge.HandleEvent(event); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(writer, http.StatusOK, map[string]bool{"accepted": true})
 }
 
 func (s *Server) handleClientConfig(writer http.ResponseWriter, _ *http.Request) {
@@ -344,4 +306,33 @@ func writeJSON(writer http.ResponseWriter, status int, value any) {
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(value)
+}
+
+func listenAvailable(address string) (net.Listener, error) {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return net.Listen("tcp", address)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 {
+		return net.Listen("tcp", address)
+	}
+
+	const maxPortOffsets = 50
+	var lastErr error
+	for offset := 0; offset <= maxPortOffsets; offset++ {
+		candidatePort := port + offset
+		if candidatePort > 65535 {
+			break
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(candidatePort)))
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+	}
+	if ln, err := net.Listen("tcp", net.JoinHostPort(host, "0")); err == nil {
+		return ln, nil
+	}
+	return nil, lastErr
 }
