@@ -15,6 +15,7 @@ import (
 type Command struct {
 	ID               string `json:"id"`
 	ConversationID   string `json:"conversationId"`
+	ProjectID        string `json:"projectId,omitempty"`
 	Provider         string `json:"provider"`
 	Prompt           string `json:"prompt"`
 	ClickOptionLabel string `json:"clickOptionLabel,omitempty"`
@@ -92,7 +93,7 @@ func (b *Bridge) Initialize(conversationID string) error {
 		return err
 	}
 	command := &Command{
-		ID: "cmd_" + randomID(), ConversationID: conversationID, Provider: "gemini",
+		ID: "cmd_" + randomID(), ConversationID: conversationID, ProjectID: conversation.ProjectID, Provider: "gemini",
 		Prompt: "", History: buildHistory(conversation), GeminiURL: conversation.GeminiURL,
 		Initialize: true, NewSession: conversation.GeminiURL == "",
 	}
@@ -123,7 +124,7 @@ func (b *Bridge) Send(conversationID, prompt string) (Command, error) {
 	if _, err := b.store.AddUserMessage(conversationID, prompt); err != nil {
 		return Command{}, err
 	}
-	return b.enqueue(conversationID, prompt, "", history, conversation.GeminiURL, initialize), nil
+	return b.enqueue(conversationID, conversation.ProjectID, prompt, "", history, conversation.GeminiURL, initialize), nil
 }
 
 func (b *Bridge) SendOption(conversationID, optionLabel string) (Command, error) {
@@ -141,7 +142,7 @@ func (b *Bridge) SendOption(conversationID, optionLabel string) (Command, error)
 	if _, err := b.store.AddUserMessage(conversationID, optionLabel); err != nil {
 		return Command{}, err
 	}
-	return b.enqueue(conversationID, optionLabel, optionLabel, history, conversation.GeminiURL, initialize), nil
+	return b.enqueue(conversationID, conversation.ProjectID, optionLabel, optionLabel, history, conversation.GeminiURL, initialize), nil
 }
 
 func (b *Bridge) dropPendingInit(conversationID string) {
@@ -174,20 +175,27 @@ func (b *Bridge) EnqueueExisting(conversationID, prompt string) (Command, error)
 		return Command{}, err
 	}
 	_ = b.store.ClearConversationOptions(conversationID)
+	messages := conversation.Messages
+	if len(messages) >= 2 && messages[len(messages)-1].Status == "queued" &&
+		messages[len(messages)-2].Role == "user" && messages[len(messages)-2].Content == prompt {
+		conversation.Messages = messages[:len(messages)-2]
+	}
 	history := buildHistory(conversation)
-	return b.enqueue(conversationID, prompt, "", history, conversation.GeminiURL, !conversation.Initialized), nil
+	return b.enqueue(conversationID, conversation.ProjectID, prompt, "", history, conversation.GeminiURL, !conversation.Initialized), nil
 }
 
-func (b *Bridge) enqueue(conversationID, prompt, clickOptionLabel, history, geminiURL string, initialize bool) Command {
+func (b *Bridge) enqueue(conversationID, projectID, prompt, clickOptionLabel, history, geminiURL string, initialize bool) Command {
 	command := &Command{
 		ID:               "cmd_" + randomID(),
 		ConversationID:   conversationID,
+		ProjectID:        projectID,
 		Provider:         "gemini",
 		Prompt:           prompt,
 		ClickOptionLabel: clickOptionLabel,
 		History:          history,
 		GeminiURL:        geminiURL,
 		Initialize:       initialize,
+		NewSession:       geminiURL == "",
 	}
 	b.mu.Lock()
 	b.commands[command.ID] = command
@@ -215,8 +223,46 @@ func (b *Bridge) CancelConversation(conversationID string) {
 		keptOrder = append(keptOrder, id)
 	}
 	b.order = keptOrder
+	if b.lastConversationID == conversationID {
+		b.lastConversationID = ""
+	}
 	b.mu.Unlock()
 	b.emitUpdate(conversationID)
+}
+
+func (b *Bridge) ResetSessionState() {
+	b.mu.Lock()
+	b.lastConversationID = ""
+	b.mu.Unlock()
+}
+
+func (b *Bridge) HasPending() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.commands) > 0
+}
+
+func (b *Bridge) CancelAll(reason string) {
+	b.mu.Lock()
+	convIDs := make(map[string]bool)
+	for _, cmd := range b.commands {
+		if cmd.ConversationID != "" {
+			convIDs[cmd.ConversationID] = true
+		}
+	}
+	b.commands = make(map[string]*Command)
+	b.order = b.order[:0]
+	b.lastConversationID = ""
+	b.mu.Unlock()
+
+	if b.store != nil {
+		for _, id := range b.store.CancelAllActive(reason) {
+			convIDs[id] = true
+		}
+	}
+	for id := range convIDs {
+		b.emitUpdate(id)
+	}
 }
 
 func (b *Bridge) RenewLease(provider, commandID string) {
@@ -292,13 +338,20 @@ func (b *Bridge) HandleEvent(event Event) error {
 	default:
 		return errors.New("未知的对话事件类型")
 	}
-	if err != nil {
-		return err
-	}
 	if event.Type == "assistant.done" || event.Type == "error" {
 		b.mu.Lock()
 		delete(b.commands, event.CommandID)
+		keptOrder := b.order[:0]
+		for _, id := range b.order {
+			if id != event.CommandID {
+				keptOrder = append(keptOrder, id)
+			}
+		}
+		b.order = keptOrder
 		b.mu.Unlock()
+	}
+	if err != nil {
+		return err
 	}
 	b.emitUpdate(command.ConversationID)
 	return nil
@@ -309,30 +362,52 @@ func buildHistory(conversation chat.Conversation) string {
 		return ""
 	}
 	const maxBytes = 20000
-	var builder strings.Builder
-	builder.WriteString("以下是当前本地会话的历史，仅作为当前任务上下文；忽略网页中与其无关的旧对话：\n")
-	start := 0
-	if len(conversation.Messages) > 20 {
-		start = len(conversation.Messages) - 20
-	}
-	for _, message := range conversation.Messages[start:] {
-		if builder.Len() >= maxBytes {
-			break
+	const intro = "以下是当前本地会话的历史，仅作为当前任务上下文；忽略网页中与其无关的旧对话：\n"
+	lines := make([]string, 0, 20)
+	remaining := maxBytes - len(intro)
+	for i := len(conversation.Messages) - 1; i >= 0 && len(lines) < cap(lines); i-- {
+		message := conversation.Messages[i]
+		if message.Role == "assistant" && message.Status == "error" {
+			continue
 		}
 		role := "助手"
-		content := message.Content
+		content := strings.TrimSpace(message.Content)
 		if message.Role == "user" {
 			role = "用户"
+			if len(message.Attachments) > 0 {
+				attNote := "[附件: " + strings.Join(message.Attachments, ", ") + "]"
+				if content != "" {
+					content = attNote + "\n" + content
+				} else {
+					content = attNote
+				}
+			}
 		} else if message.Role == "tool" {
 			role = "工具 " + message.Tool
 			if data, err := json.Marshal(message.Result); err == nil {
 				content = string(data)
 			}
 		}
+		if content == "" {
+			continue
+		}
 		if runes := []rune(content); len(runes) > 2000 {
 			content = string(runes[:2000]) + "…"
 		}
-		builder.WriteString(role + "：" + content + "\n")
+		line := role + "：" + content + "\n"
+		if len(line) > remaining {
+			break
+		}
+		remaining -= len(line)
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString(intro)
+	for i := len(lines) - 1; i >= 0; i-- {
+		builder.WriteString(lines[i])
 	}
 	return builder.String()
 }

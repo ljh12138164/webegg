@@ -16,10 +16,11 @@ func TestBuildPromptEmbedsLiveSchemasAndRules(t *testing.T) {
 		"webegg_file_read",
 		"inputSchema",
 		"每次只输出一个 webegg 代码块",
-		"收到工具结果后，必须立刻规划并输出下一次 webegg 工具调用",
-		"禁止仅凭记忆、文件名或常识猜测项目内容",
+		"每次调用工具都会消耗用户的网页对话额度",
+		"禁止凭猜测回答",
+		"webegg_grep",
+		"lineLimit",
 		"expectedHash",
-		"一次工具调用几乎不可能完成复杂任务",
 		"输出 [WebEgg:DONE] 前自检",
 	} {
 		if !strings.Contains(prompt, want) {
@@ -82,6 +83,9 @@ func TestCompletionMarkerAndContinuationRules(t *testing.T) {
 	if NeedsContinuation("[WebEgg:DONE] 完整结论", 2, "分析项目结构") {
 		t.Fatal("complex task with >=2 tool calls and [WebEgg:DONE] should complete")
 	}
+	if NeedsContinuationForScope("[WebEgg:DONE] 完整结论", 1, "分析项目结构", true) {
+		t.Fatal("scoped project task with 1 tool call and [WebEgg:DONE] should complete")
+	}
 	if NeedsContinuation("[WebEgg:DONE] 文件内容如下", 1, "读取 README.md") {
 		t.Fatal("simple read task with 1 tool call and [WebEgg:DONE] should complete")
 	}
@@ -89,5 +93,60 @@ func TestCompletionMarkerAndContinuationRules(t *testing.T) {
 	stripped := StripToolBlocks("先看看\n```webegg\n{\"tool\":\"webegg_project_list\",\"arguments\":{}}\n```\n")
 	if stripped != "先看看" {
 		t.Fatalf("StripToolBlocks mismatch: %q", stripped)
+	}
+}
+
+func TestExtractToolCallWithEmbeddedBackticksAndProjectScope(t *testing.T) {
+	payload := "```webegg\n{\"tool\":\"webegg_file_write\",\"arguments\":{\"projectId\":\"proj_1\",\"path\":\"README.md\",\"content\":\"```go\\nfmt.Println()\\n```\",\"expectedHash\":\"abc\"}}\n```"
+	call := ExtractToolCall(payload)
+	if call == nil || call.Invalid || call.Tool != "webegg_file_write" {
+		t.Fatalf("expected embedded backticks in webegg_file_write to parse cleanly, got %#v", call)
+	}
+	if gotContent, _ := call.Arguments["content"].(string); !strings.Contains(gotContent, "```go") {
+		t.Fatalf("expected content with backticks preserved, got %q", gotContent)
+	}
+	if stripped := StripToolBlocks("前缀\n" + payload + "\n后缀"); stripped != "前缀\n\n后缀" {
+		t.Fatalf("expected StripToolBlocks to strip full embedded-backtick block, got %q", stripped)
+	}
+
+	scoped := BuildPromptForProject([]ToolDefinition{
+		{Name: "webegg_project_list", Description: "List all"},
+		{Name: "webegg_file_patch", Description: "Patch file"},
+	}, &ProjectScope{ID: "proj_only", Name: "WebEgg"})
+	if strings.Contains(scoped, `"name": "webegg_project_list"`) {
+		t.Fatalf("scoped prompt should omit webegg_project_list tool definition")
+	}
+	if !strings.Contains(scoped, "proj_only") || !strings.Contains(scoped, "WebEgg") {
+		t.Fatalf("scoped prompt missing bound project metadata")
+	}
+}
+
+func TestIsQuotaLimitedDetection(t *testing.T) {
+	for _, msg := range []string{
+		"您已达到 Pro 模型的使用上限，请在 14:30 后再试。",
+		"You've reached your usage limit. Upgrade to Google AI Pro to continue.",
+		"Rate limit exceeded. Too many requests.",
+	} {
+		if !IsQuotaLimited(msg) {
+			t.Fatalf("expected quota limit detected for %q", msg)
+		}
+	}
+	codeReply := "```go\nconst notice = \"rate limit quota\"\n```\n[WebEgg:DONE]\n已读取代码。"
+	if IsQuotaLimited(codeReply) {
+		t.Fatalf("code block mentioning quota should not falsely trigger quota limit")
+	}
+	toolReply := "```webegg\n{\"tool\":\"webegg_grep\",\"arguments\":{\"projectId\":\"p1\",\"pattern\":\"quota\"}}\n```"
+	if IsQuotaLimited(toolReply) {
+		t.Fatalf("tool call searching for quota should not trigger quota limit")
+	}
+	for _, msg := range []string{
+		"Upgrade to Google AI Pro for higher usage limits.",
+		"Something went wrong. Try again later.",
+		"请稍后再试。",
+		"[WebEgg:DONE]\n已修复应用显示的 Rate limit exceeded 提示。",
+	} {
+		if IsQuotaLimited(msg) {
+			t.Fatalf("false quota limit for %q", msg)
+		}
 	}
 }
