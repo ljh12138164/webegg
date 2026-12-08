@@ -638,10 +638,25 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .quota-pill.limited { border-color: rgb(240 138 130 / 45%); background: var(--danger-bg); }
 .quota-pill.limited span { color: var(--danger); }
 .quota-notice { grid-column: 1 / -1; margin: 0; padding: 9px 12px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface-soft); color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
+.quota-bars-grid { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.quota-bar-card { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: 9px; background: var(--surface-soft); }
+.quota-bar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.quota-bar-head span { color: var(--muted); }
+.quota-bar-head strong { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+.quota-bar-track { height: 6px; overflow: hidden; border-radius: 99px; background: var(--surface-raised); }
+.quota-bar-track > i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width 240ms var(--ease); }
+.quota-bar-card small { color: var(--muted); font-size: 11px; }
 .quota-window-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .quota-window-metrics > div { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: 9px; background: var(--surface-soft); }
 .quota-window-metrics span { color: var(--muted); font-size: 11px; }
 .quota-window-metrics strong { color: var(--text); font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.quota-model-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.quota-model-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface-soft); font-size: 12px; color: var(--text-secondary); }
+.quota-model-chip b { color: var(--text); font-weight: 600; }
+.quota-model-chip small { color: var(--status-ok); font-size: 11px; }
+.quota-model-chip.active { border-color: var(--border); background: var(--surface-raised); }
+.quota-model-chip.disabled { opacity: .65; }
+.quota-model-chip.disabled small { color: var(--danger); }
 
 .profile-quick-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 .profile-quick-bar > span { color: var(--muted); font-size: 12px; }

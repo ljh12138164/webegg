@@ -1,5 +1,5 @@
 import {isValidElement, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import type {ComponentPropsWithoutRef, KeyboardEvent as ReactKeyboardEvent, ReactNode} from 'react';
+import type {ClipboardEvent, ComponentPropsWithoutRef, KeyboardEvent as ReactKeyboardEvent, ReactNode} from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -10,6 +10,7 @@ import {
     EditAndResendMessage,
     ForkConversation,
     GetConversation,
+    ImportCodeFromGitHub,
     ListConversations,
     ListProjectFiles,
     PickAndImportCodeFolder,
@@ -20,18 +21,20 @@ import {
     SelectGeminiOption,
     SendChatMessage,
     StopGeneration,
+    SyncGeminiConversation,
     TidyConversations,
+    UploadPastedFiles,
     UploadProjectFiles,
 } from '../../wailsjs/go/main/App';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {chat, config, host, main} from '../../wailsjs/go/models';
 import {ChatIcon} from './ChatIcon';
 import {ChatDropdown} from './ChatDropdown';
-import {ModelDropdown} from './ModelDropdown';
+import {ModelDropdown, ThinkingDropdown} from './ModelDropdown';
 import {ToolCard} from './ToolCard';
 import './Chat.css';
 
-type Modal = 'delete' | 'archived' | 'clear' | 'rename' | null;
+type Modal = 'delete' | 'archived' | 'clear' | 'rename' | 'quota' | 'importCode' | null;
 
 interface SlashCommandItem {
     command: string;
@@ -50,6 +53,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
 ];
 
 const LAST_PROJECT_KEY = 'webegg-last-project';
+const CONV_ACCOUNT_SCOPE_KEY = 'webegg-conv-account-scope';
 function lastConvKey(projectId: string) {
     return `webegg-last-conv:${projectId}`;
 }
@@ -71,6 +75,26 @@ function isIMEComposing(event: ReactKeyboardEvent): boolean {
     return event.nativeEvent.isComposing || event.keyCode === 229;
 }
 
+function fileToBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            const idx = result.indexOf(',');
+            resolve(idx >= 0 ? result.slice(idx + 1) : result);
+        };
+        reader.onerror = () => reject(reader.error || new Error('读取剪贴板文件失败'));
+        reader.readAsDataURL(file);
+    });
+}
+
+function pastedFileName(file: File, index: number): string {
+    if (file.name && file.name.trim()) return file.name.trim();
+    const rawExt = file.type && file.type.includes('/') ? file.type.split('/')[1].split(';')[0].toLowerCase() : 'bin';
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt === 'svg+xml' ? 'svg' : rawExt;
+    return `pasted-${Date.now()}-${index + 1}.${ext}`;
+}
+
 function extractNodeText(node: ReactNode): string {
     if (typeof node === 'string' || typeof node === 'number') return String(node);
     if (Array.isArray(node)) return node.map(extractNodeText).join('');
@@ -90,13 +114,17 @@ function detectCodeLanguage(children: ReactNode): string {
 }
 
 function quotaSummaryLabel(quota?: host.QuotaInfo): string {
+    const parts: string[] = [];
+    if (quota?.hasCurrent) parts.push(`当前 ${quota.currentPercent}%`);
+    if (quota?.hasWeekly) parts.push(`每周 ${quota.weeklyPercent}%`);
+    if (parts.length > 0) return parts.join(' · ');
     switch (quota?.status) {
         case 'limited':
             return quota.resetAt ? `已达上限（${quota.resetAt}）` : '已达上限';
         case 'warning':
             return '接近限额';
         case 'ok':
-            return '额度正常';
+            return '未检测到限额';
         default:
             return '待检测';
     }
@@ -113,17 +141,20 @@ export interface ChatWorkspaceProps {
     autoHideHost: boolean;
     toolCount: number;
     hostBusy: boolean;
+    activeAccountStats?: chat.AccountUsage;
+    usage: chat.Usage;
     pendingApprovals: main.PendingApproval[];
     onResolveApproval: (request: main.PendingApproval, approved: boolean) => void;
-    onAddProject: () => void;
+    onAddProject: () => Promise<config.Project | null> | void;
     onLaunchHost: () => void;
     onFocusHost: () => void;
     onHideHost: () => void;
     onReconnectHost: () => void;
     onToggleAutoHide: () => void;
     onSwitchModel: (modelName: string) => void;
+    onSwitchThinkingLevel: (level: string) => void;
     onRefreshModels: () => void;
-    onQueryQuota: () => void;
+    onQueryQuota: () => Promise<void>;
     onSignOut: () => void;
     onCreateProfile: () => void;
     onSwitchProfile: (profileID: string) => void;
@@ -158,6 +189,8 @@ export function ChatWorkspace({
     autoHideHost,
     toolCount,
     hostBusy,
+    activeAccountStats,
+    usage,
     pendingApprovals,
     onResolveApproval,
     onAddProject,
@@ -167,6 +200,7 @@ export function ChatWorkspace({
     onReconnectHost,
     onToggleAutoHide,
     onSwitchModel,
+    onSwitchThinkingLevel,
     onRefreshModels,
     onQueryQuota,
     onSignOut,
@@ -192,10 +226,16 @@ export function ChatWorkspace({
     const [error, setError] = useState('');
     const [infoNotice, setInfoNotice] = useState('');
     const [sending, setSending] = useState(false);
+    const [stopping, setStopping] = useState(false);
     const [transferBusy, setTransferBusy] = useState(false);
     const [optionBusy, setOptionBusy] = useState(false);
     const [renderMode, setRenderMode] = useState(true);
     const [modal, setModal] = useState<Modal>(null);
+    const [quotaLoading, setQuotaLoading] = useState(false);
+    const [repoUrlDraft, setRepoUrlDraft] = useState('');
+    const [convAccountScope, setConvAccountScope] = useState<'all' | 'current'>(() => (
+        readStorage(CONV_ACCOUNT_SCOPE_KEY) === 'current' ? 'current' : 'all'
+    ));
     const [renameDraft, setRenameDraft] = useState('');
     const [editingMsgID, setEditingMsgID] = useState('');
     const [editingDraft, setEditingDraft] = useState('');
@@ -212,6 +252,8 @@ export function ChatWorkspace({
     const nearBottomRef = useRef(true);
     const hostMenuRef = useRef<HTMLDivElement>(null);
     const composerRef = useRef<HTMLDivElement>(null);
+    const prevAccountKeyRef = useRef(`${activeProfileID}:${hostStatus.accountEmail || ''}`);
+    const isBusyRef = useRef(false);
 
     const mentionMatch = useMemo(() => /(?:^|\s)@([^\s@]*)$/.exec(input), [input]);
     const mentionOpen = mentionForceOpen || Boolean(mentionMatch);
@@ -317,19 +359,30 @@ export function ChatWorkspace({
     }, [projectID]);
 
     useEffect(() => {
+        const nextKey = `${activeProfileID}:${hostStatus.accountEmail || ''}`;
+        if (prevAccountKeyRef.current === nextKey) return;
+        const prevProfile = prevAccountKeyRef.current.split(':')[0];
+        prevAccountKeyRef.current = nextKey;
+        if (activeID) {
+            void GetConversation(activeID).then(conv => setActive(conv)).catch(() => {});
+            if (prevProfile !== activeProfileID || hostStatus.accountEmail) {
+                setError('');
+                if (active && active.messages.length > 0) {
+                    setInfoNotice(`已切换账号${hostStatus.accountEmail ? `（${hostStatus.accountEmail}）` : ''}，继续发送将自动在新账号中延续当前会话历史`);
+                }
+            }
+        }
+    }, [activeProfileID, hostStatus.accountEmail, activeID, active]);
+
+    useEffect(() => {
         let cancelled = false;
         async function initialize() {
             if (!projectID) { setConversationList(chat.List.createFrom({active: [], archived: []})); setActive(null); return; }
             setError(''); setInfoNotice(''); setActive(null); setActiveID('');
             try {
-                let list = await ListConversations(projectID);
+                const list = await ListConversations(projectID);
                 const savedID = readStorage(lastConvKey(projectID));
-                let initialID = list.active.some(c => c.id === savedID) ? savedID : (list.active[0]?.id || '');
-                if (!initialID) {
-                    const created = await CreateConversation(projectID);
-                    initialID = created.id;
-                    list = await ListConversations(projectID);
-                }
+                const initialID = list.active.some(c => c.id === savedID) ? savedID : (list.active[0]?.id || '');
                 if (cancelled) return;
                 setConversationList(list);
                 setActiveID(initialID);
@@ -357,6 +410,27 @@ export function ChatWorkspace({
     }, [activeID]);
 
     useEffect(() => {
+        isBusyRef.current = Boolean(active && active.id === activeID && active.messages.some(m => m.status === 'queued' || m.status === 'running'));
+    }, [active, activeID]);
+
+    const settledThread = active?.id === activeID && active.messages.at(-1)?.role === 'assistant' &&
+        active.messages.at(-1)?.status === 'complete' ? active.updatedAt : '';
+    useEffect(() => {
+        if (settledThread) void refreshList().catch(reason => setError(String(reason)));
+    }, [settledThread, refreshList]);
+
+    useEffect(() => {
+        if (!activeID || !providerReady) return;
+        if (active && active.id === activeID && active.messages.some(m => m.status === 'queued' || m.status === 'running')) return;
+        const timer = window.setTimeout(() => {
+            if (!isBusyRef.current) {
+                void SyncGeminiConversation(activeID).catch(() => {});
+            }
+        }, 200);
+        return () => window.clearTimeout(timer);
+    }, [activeID, providerReady, activeProfileID, hostStatus.accountEmail]);
+
+    useEffect(() => {
         if (!nearBottomRef.current) return;
         endRef.current?.scrollIntoView({behavior: 'smooth', block: 'end'});
     }, [active?.messages.length, active?.messages.at(-1)?.content, active?.messages.at(-1)?.thought, active?.messages.at(-1)?.options?.length]);
@@ -376,7 +450,7 @@ export function ChatWorkspace({
     }
 
     async function createConversation() {
-        if (!projectID) return;
+        if (!projectID || transferBusy) return;
         setError(''); setInfoNotice('');
         try {
             const created = await CreateConversation(projectID);
@@ -428,7 +502,7 @@ export function ChatWorkspace({
 
     async function send() {
         const content = input.trim();
-        if (!content || !active || sending || !providerReady) return;
+        if (!content || !active || sending || transferBusy || isBusy || !providerReady) return;
         setSending(true); setError(''); setInfoNotice('');
         nearBottomRef.current = true;
         try {
@@ -442,19 +516,28 @@ export function ChatWorkspace({
         } catch (reason) { setError(String(reason)); } finally { setSending(false); inputRef.current?.focus(); }
     }
 
+    async function handleQuickAddProject() {
+        const added = await onAddProject();
+        if (added && added.id) {
+            setProjectID(added.id);
+        }
+    }
+
     async function stopActive() {
-        if (!active) return;
+        if (!active || stopping) return;
+        setStopping(true);
         setError('');
         try {
             await StopGeneration(active.id);
             const updated = await GetConversation(active.id);
             setActive(updated);
             await refreshList();
-        } catch (reason) { setError(String(reason)); }
+            setInfoNotice('已中断当前对话生成');
+        } catch (reason) { setError(String(reason)); } finally { setStopping(false); }
     }
 
     async function regenerateLast() {
-        if (!active || !providerReady) return;
+        if (!active || !providerReady || transferBusy) return;
         setError('');
         try {
             const updated = await RegenerateMessage(active.id);
@@ -464,7 +547,7 @@ export function ChatWorkspace({
     }
 
     async function submitEditResend(messageID: string) {
-        if (!active || !providerReady) return;
+        if (!active || !providerReady || transferBusy) return;
         const next = editingDraft.trim();
         if (!next) return;
         setError('');
@@ -502,9 +585,10 @@ export function ChatWorkspace({
     }
 
     async function handlePickUpload() {
-        if (!providerReady || transferBusy) return;
+        if (!active || !providerReady || transferBusy || isBusy) return;
         setTransferBusy(true); setError('');
         try {
+            await SyncGeminiConversation(active.id);
             const uploaded = await PickAndUploadFiles();
             if (uploaded && uploaded.length > 0) {
                 setInfoNotice(`已上传 ${uploaded.length} 个文件到 Gemini 附件区`);
@@ -514,15 +598,76 @@ export function ChatWorkspace({
     }
 
     async function handlePickImportFolder() {
-        if (!providerReady || transferBusy) return;
+        if (!active || !providerReady || transferBusy || isBusy) return;
         setTransferBusy(true); setError('');
         try {
+            await SyncGeminiConversation(active.id);
             const imported = await PickAndImportCodeFolder();
             if (imported && imported.length > 0) {
                 setInfoNotice(`已导入 ${imported.length} 个代码文件到 Gemini 附件区`);
+                setModal(null);
                 onRefreshSnapshot();
             }
         } catch (reason) { setError(String(reason)); } finally { setTransferBusy(false); }
+    }
+
+    async function handleImportGitHub() {
+        const repoUrl = repoUrlDraft.trim();
+        if (!active || !providerReady || transferBusy || isBusy || !repoUrl) return;
+        setTransferBusy(true); setError('');
+        try {
+            await SyncGeminiConversation(active.id);
+            const imported = await ImportCodeFromGitHub(repoUrl);
+            setInfoNotice(imported && imported.length > 0 ? `已从 GitHub 导入 ${imported.length} 项代码到 Gemini` : '已提交 GitHub 代码库导入请求');
+            setRepoUrlDraft('');
+            setModal(null);
+            onRefreshSnapshot();
+        } catch (reason) { setError(String(reason)); } finally { setTransferBusy(false); }
+    }
+
+    async function handlePasteFiles(event: ClipboardEvent<HTMLTextAreaElement>) {
+        const data = event.clipboardData;
+        if (!data) return;
+        const files: File[] = [];
+        if (data.files && data.files.length > 0) {
+            for (let i = 0; i < data.files.length; i++) {
+                const file = data.files.item(i);
+                if (file) files.push(file);
+            }
+        } else if (data.items && data.items.length > 0) {
+            for (let i = 0; i < data.items.length; i++) {
+                const item = data.items[i];
+                if (item && item.kind === 'file') {
+                    const file = item.getAsFile();
+                    if (file) files.push(file);
+                }
+            }
+        }
+        const validFiles = files.filter(file => file.size > 0);
+        if (validFiles.length === 0) return;
+
+        event.preventDefault();
+        if (!active || !providerReady) {
+            setError('Gemini 宿主未就绪，请先启动或连接窗口后再粘贴文件');
+            return;
+        }
+        if (transferBusy || isBusy) return;
+        setTransferBusy(true);
+        setError('');
+        try {
+            const names = validFiles.map((file, idx) => pastedFileName(file, idx));
+            const contents = await Promise.all(validFiles.map(fileToBase64));
+            await SyncGeminiConversation(active.id);
+            const uploaded = await UploadPastedFiles(names, contents);
+            if (uploaded && uploaded.length > 0) {
+                setInfoNotice(`已粘贴并上传 ${uploaded.length} 个文件到 Gemini 附件区`);
+                onRefreshSnapshot();
+            }
+        } catch (reason) {
+            setError(String(reason));
+        } finally {
+            setTransferBusy(false);
+        }
     }
 
     async function handleClearAttachments() {
@@ -536,7 +681,7 @@ export function ChatWorkspace({
     }
 
     async function handleSelectOption(label: string) {
-        if (!active || !providerReady || optionBusy) return;
+        if (!active || !providerReady || optionBusy || transferBusy || isBusy) return;
         setOptionBusy(true); setError('');
         nearBottomRef.current = true;
         try {
@@ -557,9 +702,10 @@ export function ChatWorkspace({
     }
 
     async function uploadMentionFile(relPath: string) {
-        if (!projectID || !providerReady || transferBusy) return;
+        if (!projectID || !active || !providerReady || transferBusy || isBusy) return;
         setTransferBusy(true); setError('');
         try {
+            await SyncGeminiConversation(active.id);
             const uploaded = await UploadProjectFiles(projectID, [relPath]);
             if (uploaded && uploaded.length > 0) {
                 setInfoNotice(`已直接上传 ${relPath} 到 Gemini`);
@@ -567,6 +713,17 @@ export function ChatWorkspace({
                 onRefreshSnapshot();
             }
         } catch (reason) { setError(String(reason)); } finally { setTransferBusy(false); }
+    }
+
+    async function handleQueryQuota() {
+        setModal('quota');
+        if (!providerReady || quotaLoading) return;
+        setQuotaLoading(true);
+        try {
+            await onQueryQuota();
+        } finally {
+            setQuotaLoading(false);
+        }
     }
 
     function executeSlashCommand(item: SlashCommandItem) {
@@ -579,10 +736,10 @@ export function ChatWorkspace({
                 void handlePickUpload();
                 break;
             case '/import':
-                void handlePickImportFolder();
+                setModal('importCode');
                 break;
             case '/quota':
-                onQueryQuota();
+                void handleQueryQuota();
                 break;
             case '/review':
                 setInput('检查当前 Git 状态和未提交差异，给出代码审阅与潜在风险建议。');
@@ -599,12 +756,12 @@ export function ChatWorkspace({
         inputRef.current?.focus();
     }
 
-    if (!projects.length) return <section className="chat-empty-projects"><span><ChatIcon name="folder" size={26}/></span><h2>先授权一个项目文件夹</h2><p>每个项目都有独立的会话、工具记录和本地历史。</p><button className="chat-primary-button" onClick={onAddProject}><ChatIcon name="plus" size={15}/>添加项目</button></section>;
-
     const isBusy = Boolean(active?.messages.some(m => m.status === 'queued' || m.status === 'running'));
     const onlyInitialization = active?.messages.length === 1 && active.messages[0].role === 'assistant' && !active.messages[0].content && (active.messages[0].status === 'queued' || active.messages[0].status === 'running');
     const availableModels = hostStatus.models || [];
     const currentModel = hostStatus.currentModel || active?.model || '';
+    const availableThinkingLevels = hostStatus.thinkingLevels || [];
+    const currentThinkingLevel = hostStatus.currentThinkingLevel || '';
     const hasUserMessage = Boolean(active?.messages.some(m => m.role === 'user'));
     const emptyConvCount = conversationList.active.filter(summary => summary.title === '新会话').length;
     const canTidyEmpty = emptyConvCount > 1 || (emptyConvCount === 1 && conversationList.active.length > 1);
@@ -612,16 +769,82 @@ export function ChatWorkspace({
     const attachments = hostStatus.attachments || [];
     const webTools = hostStatus.webTools || [];
 
+    const currentEmailLower = (hostStatus.accountEmail || '').trim().toLowerCase();
+    const effectiveProfile = (activeProfileID || 'default').trim() || 'default';
+    const currentAccountKey = currentEmailLower ? `email:${currentEmailLower}` : `profile:${effectiveProfile}`;
+
+    const visibleConversations = useMemo(() => {
+        if (convAccountScope === 'all') return conversationList.active;
+        return conversationList.active.filter(summary => {
+            const keys = summary.accountKeys || [];
+            if (keys.includes(currentAccountKey)) return true;
+            if (currentEmailLower && summary.accountEmail && summary.accountEmail.toLowerCase() === currentEmailLower) return true;
+            if (!summary.accountEmail && keys.length === 0) {
+                return !summary.profileId || summary.profileId === effectiveProfile;
+            }
+            return false;
+        });
+    }, [conversationList.active, convAccountScope, currentAccountKey, currentEmailLower, effectiveProfile]);
+
+    const currentThreadUrl = useMemo(() => {
+        if (!active) return '';
+        if (active.geminiThreads && Object.keys(active.geminiThreads).length > 0) {
+            if (active.geminiThreads[currentAccountKey]) return active.geminiThreads[currentAccountKey];
+            return '';
+        }
+        if (!active.geminiUrl) return '';
+        const savedEmail = active.messages.findLast(m => m.role === 'assistant' && m.status === 'complete' && m.accountEmail)?.accountEmail;
+        const ownerEmail = (savedEmail || active.accountEmail || '').trim().toLowerCase();
+        const ownerProfile = (active.profileId || 'default').trim() || 'default';
+        if (currentEmailLower) {
+            if (ownerEmail) return ownerEmail === currentEmailLower ? active.geminiUrl : '';
+            return ownerProfile === effectiveProfile ? active.geminiUrl : '';
+        }
+        return !ownerEmail && ownerProfile === effectiveProfile ? active.geminiUrl : '';
+    }, [active, currentAccountKey, currentEmailLower, effectiveProfile]);
+    const hasForeignHistoryOnly = Boolean(active && active.messages.length > 0 && !currentThreadUrl && (active.geminiUrl || (active.geminiThreads && Object.keys(active.geminiThreads).length > 0)));
+
+    if (!projects.length) return <section className="chat-empty-projects"><span><ChatIcon name="folder" size={26}/></span><h2>先授权一个项目文件夹</h2><p>每个项目都有独立的会话、工具记录和本地历史。</p><button className="chat-primary-button" onClick={() => void handleQuickAddProject()}><ChatIcon name="plus" size={15}/>添加项目</button></section>;
+
+    function toggleConvAccountScope() {
+        const next = convAccountScope === 'all' ? 'current' : 'all';
+        setConvAccountScope(next);
+        writeStorage(CONV_ACCOUNT_SCOPE_KEY, next);
+    }
+
     return <div className="chat-workspace">
         <section className="local-chat-main">
             <header className="local-chat-header">
                 <div className="chat-switchers">
                     <button className="chat-menu-trigger" onClick={onOpenMenu} title="打开工作区导航" aria-label="打开工作区导航"><ChatIcon name="grid" size={15}/><span>WebEgg</span></button>
                     <span className="switcher-divider"/>
-                    <ChatDropdown icon="folder" label="项目" variant="project" value={projectID} items={projects.map(project => ({id: project.id, label: project.name, detail: project.path}))} onSelect={setProjectID} emptyLabel="选择项目"/>
+                    <ChatDropdown icon="folder" label="项目" variant="project" value={projectID} items={projects.map(project => ({id: project.id, label: project.name, detail: project.path}))} onSelect={setProjectID} disabled={transferBusy} emptyLabel="选择项目"/>
+                    <button className="new-project-icon" onClick={() => void handleQuickAddProject()} disabled={transferBusy} title="快捷添加授权项目" aria-label="添加项目"><ChatIcon name="plus" size={14}/></button>
                     <span className="switcher-divider"/>
-                    <ChatDropdown icon="message" label="会话" variant="conversation" value={activeID} items={conversationList.active.map(summary => ({id: summary.id, label: summary.title, detail: relativeTime(summary.updatedAt)}))} onSelect={setActiveID} emptyLabel="没有会话"/>
-                    <button className="new-conversation-icon" onClick={createConversation} title="新建会话并自动准备 Gemini 上下文" aria-label="新建会话"><ChatIcon name="plus" size={15}/></button>
+                    <ChatDropdown
+                        icon="message"
+                        label="会话"
+                        variant="conversation"
+                        value={activeID}
+                        items={visibleConversations.map(summary => {
+                            const accountTag = summary.accountEmail ? summary.accountEmail.split('@')[0] : '';
+                            return {
+                                id: summary.id,
+                                label: summary.title,
+                                detail: accountTag ? `${relativeTime(summary.updatedAt)} · ${accountTag}` : relativeTime(summary.updatedAt),
+                            };
+                        })}
+                        onSelect={setActiveID}
+                        disabled={transferBusy}
+                        emptyLabel={convAccountScope === 'current' ? '当前账号暂无会话' : '没有会话'}
+                        headerExtra={<button
+                            type="button"
+                            className="dropdown-scope-toggle"
+                            onClick={e => { e.stopPropagation(); toggleConvAccountScope(); }}
+                            title="切换显示全部账号或仅当前账号的本地会话"
+                        >{convAccountScope === 'all' ? '全部账号' : '仅当前账号'}</button>}
+                    />
+                    <button className="new-conversation-icon" onClick={createConversation} disabled={transferBusy} title="新建会话" aria-label="新建会话"><ChatIcon name="plus" size={15}/></button>
                     {active && <button className="tidy-button" onClick={() => { setRenameDraft(active.title); setModal('rename'); }} title="重命名当前会话">重命名</button>}
                     {canTidyEmpty && <button className="tidy-button" onClick={tidyEmpty} title="清理未使用的空会话">清理空会话</button>}
                 </div>
@@ -681,7 +904,7 @@ export function ChatWorkspace({
                                         {!hostStatus.hidden && <button type="button" onClick={() => { setHostMenuOpen(false); onHideHost(); }} disabled={hostBusy}>隐藏到后台运行</button>}
                                     </>
                                 )}
-                                <button type="button" onClick={() => { setHostMenuOpen(false); onQueryQuota(); }} disabled={hostBusy || !providerReady}>实时查询当前额度</button>
+                                <button type="button" onClick={() => { setHostMenuOpen(false); void handleQueryQuota(); }} disabled={hostBusy || !providerReady}>实时查询当前额度</button>
                                 <button type="button" onClick={() => { setHostMenuOpen(false); onReconnectHost(); }} disabled={hostBusy}>重新连接 CDP</button>
                                 <button type="button" className={`toggle-row ${autoHideHost ? 'active' : ''}`} onClick={() => onToggleAutoHide()} disabled={hostBusy}>
                                     <span>就绪后自动隐藏窗口</span>
@@ -738,12 +961,13 @@ export function ChatWorkspace({
 
             <div className="local-message-scroll" ref={scrollRef} onScroll={handleMessageScroll}>
                 <div className="local-message-list">
-                    {!active ? <div className="chat-welcome"><span><ChatIcon name="message" size={26}/></span><h2>开始一个项目会话</h2><p>点击上方 + 新建会话，WebEgg 会自动拉起并连接本机 Gemini 窗口。</p><button className="chat-primary-button" onClick={createConversation}><ChatIcon name="plus" size={15}/>新建会话</button></div> : active.messages.length === 0 ? <div className="chat-welcome"><span><ChatIcon name="sparkles" size={27}/></span><h2>这个项目，从哪开始？</h2><p>Gemini 与本地 MCP 进程直连协作，所有文件、Git 与命令都在你的本机完成。输入 / 呼出快捷命令，输入 @ 引用项目文件。</p><div className="prompt-suggestions"><button onClick={() => setInput('先浏览项目结构，告诉我这个项目是做什么的。')}>分析项目结构<ChatIcon name="chevron" size={13}/></button><button onClick={() => setInput('查找项目的测试入口并运行测试，汇总结果。')}>运行项目测试<ChatIcon name="chevron" size={13}/></button><button onClick={() => setInput('检查当前 Git 状态和未提交差异，给出代码审阅建议。')}>审阅当前改动<ChatIcon name="chevron" size={13}/></button></div></div> : onlyInitialization ? <ChatBootState hostStatus={hostStatus} toolCount={toolCount} onLaunchHost={onLaunchHost} onFocusHost={onFocusHost}/> : active.messages.map((message, index) => <MessageView
+                    {!active ? <div className="chat-welcome"><span><ChatIcon name="message" size={26}/></span><h2>开始一个项目会话</h2><p>点击上方 + 创建空白会话，发送首条消息时自动对接当前选中项目与本地工具。</p><button className="chat-primary-button" onClick={createConversation}><ChatIcon name="plus" size={15}/>新建会话</button></div> : active.messages.length === 0 ? <div className="chat-welcome"><span><ChatIcon name="sparkles" size={27}/></span><h2>这个项目，从哪开始？</h2><p>Gemini 与本地 MCP 进程直连协作，所有文件、Git 与命令都在你的本机完成。输入 / 呼出快捷命令，输入 @ 引用项目文件。</p><div className="prompt-suggestions"><button onClick={() => setInput('先浏览项目结构，告诉我这个项目是做什么的。')}>分析项目结构<ChatIcon name="chevron" size={13}/></button><button onClick={() => setInput('查找项目的测试入口并运行测试，汇总结果。')}>运行项目测试<ChatIcon name="chevron" size={13}/></button><button onClick={() => setInput('检查当前 Git 状态和未提交差异，给出代码审阅建议。')}>审阅当前改动<ChatIcon name="chevron" size={13}/></button></div></div> : onlyInitialization ? <ChatBootState hostStatus={hostStatus} toolCount={toolCount} onLaunchHost={onLaunchHost} onFocusHost={onFocusHost}/> : active.messages.map((message, index) => <MessageView
                         key={message.id}
                         message={message}
                         renderMode={renderMode}
                         isLast={index === active.messages.length - 1}
                         isBusy={isBusy}
+                        stopping={stopping}
                         optionBusy={optionBusy}
                         providerReady={providerReady}
                         editing={editingMsgID === message.id}
@@ -752,6 +976,7 @@ export function ChatWorkspace({
                         onCancelEdit={() => { setEditingMsgID(''); setEditingDraft(''); }}
                         onEditDraftChange={setEditingDraft}
                         onSubmitEdit={() => void submitEditResend(message.id)}
+                        onStop={() => void stopActive()}
                         onFork={() => void forkAt(message.id)}
                         onRegenerate={() => void regenerateLast()}
                         onSelectOption={label => void handleSelectOption(label)}
@@ -831,6 +1056,7 @@ export function ChatWorkspace({
                         ref={inputRef}
                         value={input}
                         onChange={event => setInput(event.target.value)}
+                        onPaste={event => void handlePasteFiles(event)}
                         onKeyDown={event => {
                             if (slashOpen) {
                                 if (event.key === 'ArrowDown') { event.preventDefault(); setSlashIndex(i => (i + 1) % slashMatches.length); return; }
@@ -857,7 +1083,7 @@ export function ChatWorkspace({
                                 void send();
                             }
                         }}
-                        placeholder={providerReady ? '给这个项目安排一个任务…（输入 / 呼出指令，@ 引用项目文件）' : launching ? '正在自动连接本机 Gemini 窗口，请稍候…' : needsLogin ? '请在弹出的浏览器窗口中完成 Google 登录…' : '请先点击上方「启动窗口」…'}
+                        placeholder={providerReady ? '给这个项目安排一个任务…（输入 / 呼出指令，@ 引用项目文件，支持粘贴文件/截图）' : launching ? '正在自动连接本机 Gemini 窗口，请稍候…' : needsLogin ? '请在弹出的浏览器窗口中完成 Google 登录…' : '请先点击上方「启动窗口」…'}
                         rows={3}
                         disabled={!active}
                     />
@@ -868,7 +1094,7 @@ export function ChatWorkspace({
                                 <ChatIcon name="paperclip" size={13}/>
                                 <span>上传文件</span>
                             </button>
-                            <button type="button" className="composer-tool-btn" onClick={() => void handlePickImportFolder()} disabled={!providerReady || transferBusy} title="选择代码目录批量导入到 Gemini">
+                            <button type="button" className="composer-tool-btn" onClick={() => setModal('importCode')} disabled={!providerReady || transferBusy} title="通过 GitHub 网址或本地文件夹导入代码到 Gemini">
                                 <ChatIcon name="folderCode" size={13}/>
                                 <span>导入代码</span>
                             </button>
@@ -907,14 +1133,30 @@ export function ChatWorkspace({
                                 onSwitchModel={onSwitchModel}
                                 onRefreshModels={onRefreshModels}
                             />
+                            <ThinkingDropdown
+                                currentLevel={currentThinkingLevel}
+                                levels={availableThinkingLevels}
+                                providerReady={providerReady}
+                                busy={hostBusy}
+                                onSwitchLevel={onSwitchThinkingLevel}
+                                onRefresh={onRefreshModels}
+                            />
                             <span className="composer-tools-badge">{toolCount} 项工具</span>
-                            {active?.geminiUrl && <span className="composer-thread-badge" title={active.geminiUrl}>已绑定网页线程</span>}
+                            {currentThreadUrl ? <button
+                                type="button"
+                                className="composer-thread-badge clickable"
+                                onClick={() => void SyncGeminiConversation(active!.id).catch(reason => setError(String(reason)))}
+                                disabled={!providerReady || isBusy}
+                                title={`点击在 Gemini 窗口中切换到对应网页对话：${currentThreadUrl}`}
+                            >已绑定网页线程</button> : hasForeignHistoryOnly && (
+                                <span className="composer-thread-badge" title="此会话由其他账号创建，在当前账号发送下一条消息时会自动新建线程并带入本地历史">新账号 · 发送将自动续接历史</span>
+                            )}
                         </div>
                         <div className="composer-send">
-                            {isBusy && <button type="button" className="composer-stop-btn" onClick={() => void stopActive()} title="停止当前生成">停止生成</button>}
+                            {isBusy && <button type="button" className="composer-stop-btn" onClick={() => void stopActive()} disabled={stopping} title="手动中断当前生成与工具循环">{stopping ? '正在中断…' : '中断对话'}</button>}
                             {!isBusy && hasUserMessage && providerReady && <button type="button" className="composer-regen-btn" onClick={() => void regenerateLast()} title="重新生成最后一条回复">重新生成</button>}
                             <span className="send-shortcut">Enter 发送 · Shift+Enter 换行</span>
-                            <button className="composer-submit-btn" onClick={send} disabled={!input.trim() || !active || sending || !providerReady} aria-label="发送消息">{sending ? <span className="tool-spinner"/> : <ChatIcon name="send" size={16}/>}</button>
+                            <button className="composer-submit-btn" onClick={send} disabled={!input.trim() || !active || sending || isBusy || transferBusy || !providerReady} aria-label="发送消息">{sending ? <span className="tool-spinner"/> : <ChatIcon name="send" size={16}/>}</button>
                         </div>
                     </div>
                 </div>
@@ -939,6 +1181,121 @@ export function ChatWorkspace({
                 </>}
                 {modal === 'clear' && <>
                     <span className="modal-emblem danger"><ChatIcon name="alert" size={22}/></span><h2>清空本项目全部会话？</h2><p>当前会话、归档记录和工具历史都会被永久删除，无法恢复。项目文件不受影响。</p><div className="modal-actions"><button className="modal-secondary" onClick={() => setModal('archived')}>返回</button><button className="modal-danger" onClick={clearAll}>永久清空</button></div>
+                </>}
+                {modal === 'quota' && (() => {
+                    const liveQuota = providerReady ? hostStatus.quota : undefined;
+                    const email = hostStatus.accountEmail;
+                    const activeProfile = profiles.find(p => p.id === activeProfileID);
+                    const accUsage = activeAccountStats;
+                    const modelUsageList = usage.models || [];
+                    return <>
+                        <span className="modal-emblem"><ChatIcon name="sparkles" size={22}/></span>
+                        <h2>额度与用量状态</h2>
+                        <p className="quota-modal-subtitle">
+                            {email || activeProfile?.name || '当前账号'}
+                            {liveQuota?.plan ? ` · ${liveQuota.plan}` : ''}
+                            {` · ${quotaSummaryLabel(liveQuota)}`}
+                        </p>
+                        <div className="quota-modal-section">
+                            <div className="quota-modal-kv">
+                                <span>状态</span>
+                                <strong className={`quota-status-text ${liveQuota?.status || 'unknown'}`}>
+                                    {quotaLoading ? '正在检测…' : quotaSummaryLabel(liveQuota)}
+                                </strong>
+                            </div>
+                            {liveQuota?.updatedText && <div className="quota-modal-kv">
+                                <span>用量更新时间</span>
+                                <strong>{liveQuota.updatedText}</strong>
+                            </div>}
+                            {liveQuota?.checkedAt && <div className="quota-modal-kv">
+                                <span>检测时间</span>
+                                <strong>{new Date(liveQuota.checkedAt).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'})}</strong>
+                            </div>}
+                            {(liveQuota?.hasCurrent || liveQuota?.hasWeekly || liveQuota?.extraUsage) && (
+                                <div className="quota-bars">
+                                    {liveQuota.hasCurrent && (
+                                        <div className="quota-bar-row">
+                                            <div className="quota-bar-meta"><span>当前用量</span><strong>{liveQuota.currentPercent}%</strong></div>
+                                            <div className="quota-bar-track"><i style={{width: `${Math.max(0, Math.min(100, liveQuota.currentPercent))}%`}}/></div>
+                                            {liveQuota.currentResetAt && <small>{liveQuota.currentResetAt}</small>}
+                                        </div>
+                                    )}
+                                    {liveQuota.hasWeekly && (
+                                        <div className="quota-bar-row">
+                                            <div className="quota-bar-meta"><span>每周限额</span><strong>{liveQuota.weeklyPercent}%</strong></div>
+                                            <div className="quota-bar-track"><i style={{width: `${Math.max(0, Math.min(100, liveQuota.weeklyPercent))}%`}}/></div>
+                                            {liveQuota.weeklyResetAt && <small>{liveQuota.weeklyResetAt}</small>}
+                                        </div>
+                                    )}
+                                    {liveQuota.extraUsage && (
+                                        <div className="quota-modal-kv">
+                                            <span>额外用量</span>
+                                            <strong>{liveQuota.extraUsage}</strong>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                            {liveQuota?.notice && <div className="quota-modal-notice">{liveQuota.notice}</div>}
+                        </div>
+                        {availableModels.length > 0 && <div className="quota-modal-section">
+                            <div className="quota-modal-label">网页模型可用性</div>
+                            <div className="quota-modal-models">
+                                {availableModels.map(m => (
+                                    <div key={m.name} className={`quota-modal-model ${m.disabled ? 'disabled' : m.selected ? 'active' : ''}`}>
+                                        <span>{m.name}</span>
+                                        <small>{m.disabled ? (m.disabledReason || '不可用') : m.selected ? '当前使用' : '可用'}</small>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>}
+                        <div className="quota-modal-section">
+                            <div className="quota-modal-label">本机滚动窗口统计</div>
+                            <div className="quota-modal-stats">
+                                <div><span>近 3 小时</span><strong>{accUsage?.messages3h ?? 0} 消息</strong></div>
+                                <div><span>24 小时</span><strong>{accUsage?.messages24h ?? 0} 消息</strong></div>
+                                <div><span>24h 工具</span><strong>{accUsage?.toolCalls24h ?? 0} 次</strong></div>
+                                <div><span>近 7 天</span><strong>{accUsage?.messages7d ?? 0} 消息</strong></div>
+                            </div>
+                            {modelUsageList.length > 0 && <div className="quota-modal-model-usage">
+                                <small>本机各账号模型汇总</small>
+                                {modelUsageList.slice(0, 4).map(mu => (
+                                    <div key={mu.model}>
+                                        <span>{mu.model}</span>
+                                        <small>{mu.messages} 消息 · ~{mu.estimatedTokens} tok</small>
+                                    </div>
+                                ))}
+                            </div>}
+                        </div>
+                        <p className="quota-modal-hint">已直接抓取 Gemini 用量限额页面（gemini.google.com/usage）的当前用量与每周限额百分比，并结合模型可用性与本机窗口统计展示。</p>
+                        <div className="modal-actions">
+                            <button className="modal-secondary" onClick={() => setModal(null)}>关闭</button>
+                            <button className="modal-primary" onClick={() => void handleQueryQuota()} disabled={!providerReady || quotaLoading}>
+                                {quotaLoading ? '检测中…' : '重新检测'}
+                            </button>
+                        </div>
+                    </>;
+                })()}
+                {modal === 'importCode' && <>
+                    <span className="modal-emblem"><ChatIcon name="folderCode" size={22}/></span>
+                    <h2>导入代码到 Gemini</h2>
+                    <p>粘贴 GitHub 代码库或分支网址直接通过 Gemini 原生导入，或选择本地文件夹上传。</p>
+                    <input
+                        className="rename-input"
+                        value={repoUrlDraft}
+                        onChange={event => setRepoUrlDraft(event.target.value)}
+                        onKeyDown={event => { if (event.key === 'Enter' && !isIMEComposing(event)) void handleImportGitHub(); }}
+                        placeholder="https://github.com/owner/repo"
+                        autoFocus
+                    />
+                    <div className="modal-actions import-code-actions">
+                        <button className="modal-secondary" onClick={() => setModal(null)} disabled={transferBusy}>取消</button>
+                        <button className="modal-secondary" onClick={() => void handlePickImportFolder()} disabled={!active || !providerReady || transferBusy || isBusy}>
+                            {transferBusy ? '处理中…' : '选择本地文件夹'}
+                        </button>
+                        <button className="modal-primary" onClick={() => void handleImportGitHub()} disabled={!active || !providerReady || transferBusy || isBusy || !repoUrlDraft.trim()}>
+                            {transferBusy ? '导入中…' : '导入 GitHub'}
+                        </button>
+                    </div>
                 </>}
             </section>
         </div>}
@@ -993,6 +1350,7 @@ function MessageView({
     renderMode,
     isLast,
     isBusy,
+    stopping,
     optionBusy,
     providerReady,
     editing,
@@ -1001,6 +1359,7 @@ function MessageView({
     onCancelEdit,
     onEditDraftChange,
     onSubmitEdit,
+    onStop,
     onFork,
     onRegenerate,
     onSelectOption,
@@ -1011,6 +1370,7 @@ function MessageView({
     renderMode: boolean;
     isLast: boolean;
     isBusy: boolean;
+    stopping: boolean;
     optionBusy: boolean;
     providerReady: boolean;
     editing: boolean;
@@ -1019,6 +1379,7 @@ function MessageView({
     onCancelEdit: () => void;
     onEditDraftChange: (value: string) => void;
     onSubmitEdit: () => void;
+    onStop: () => void;
     onFork: () => void;
     onRegenerate: () => void;
     onSelectOption: (label: string) => void;
@@ -1092,7 +1453,13 @@ function MessageView({
             <div className="assistant-meta">
                 <strong>Gemini</strong>
                 {message.model && <em title={message.accountEmail || undefined}>{message.model}</em>}
+                {message.accountEmail && <span className="assistant-account-tag" title={message.accountEmail}>{message.accountEmail.split('@')[0]}</span>}
                 <span>{message.status === 'queued' ? '排队中' : message.status === 'running' ? '正在回复' : failed ? '失败' : '已完成'}</span>
+                {(message.status === 'queued' || message.status === 'running') && (
+                    <button type="button" className="assistant-inline-stop" onClick={onStop} disabled={stopping}>
+                        {stopping ? '中断中…' : '中断'}
+                    </button>
+                )}
             </div>
 
             {message.thought && <div className="thought-box">

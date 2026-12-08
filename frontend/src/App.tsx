@@ -23,6 +23,7 @@ import {
     SetToolCallLimit,
     SignOutGemini,
     SwitchGeminiModel,
+    SwitchGeminiThinkingLevel,
     SwitchProfile,
     ToggleGeminiWebTool,
 } from '../wailsjs/go/main/App';
@@ -37,7 +38,7 @@ const EMPTY_SNAPSHOT = main.Snapshot.createFrom({
     service: {running: false, url: 'http://127.0.0.1:8787/mcp'},
     extension: {connected: false},
     provider: {connected: false},
-    host: {state: 'stopped', profileId: 'default', models: [], quota: {}, webTools: [], attachments: []},
+    host: {state: 'stopped', profileId: 'default', models: [], thinkingLevels: [], quota: {}, webTools: [], attachments: []},
     activity: {},
     projects: [],
     profiles: [],
@@ -45,7 +46,7 @@ const EMPTY_SNAPSHOT = main.Snapshot.createFrom({
     tokenConfigured: false,
     automationMode: 'automatic',
     toolCallLimit: 0,
-    autoHideHost: false,
+    autoHideHost: true,
     pendingApprovals: [],
     usage: {conversations: 0, archivedCount: 0, messages: 0, toolCalls: 0, promptChars: 0, responseChars: 0, estimatedTokens: 0, errorCount: 0, tools: [], categories: [], days: [], models: [], accounts: []},
     toolCount: 0,
@@ -159,7 +160,6 @@ function App() {
         try { return localStorage.getItem('webegg-theme') === 'light' ? 'light' : 'dark'; } catch { return 'dark'; }
     });
     const [snapshot, setSnapshot] = useState<main.Snapshot>(EMPTY_SNAPSHOT);
-    const [quotaReport, setQuotaReport] = useState<main.QuotaReport | null>(null);
     const [activeTab, setActiveTab] = useState<Tab>('chats');
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState('');
@@ -174,6 +174,7 @@ function App() {
             const current = await GetSnapshot();
             setSnapshot(current);
             if (clearError) setError('');
+            return current;
         } catch (reason) {
             setError(String(reason));
         } finally {
@@ -217,12 +218,17 @@ function App() {
         setBusy(action); setError(''); setNotice('');
         try { await task(); } catch (reason) { setError(String(reason)); } finally { setBusy(''); }
     }
-    function addProject() {
-        void run('project', async () => {
+    async function addProject(): Promise<config.Project | null> {
+        let created: config.Project | null = null;
+        await run('project', async () => {
             const project = await AddProject() as config.Project | null;
             await refresh();
-            if (project) setNotice(`已授权项目「${project.name}」`);
+            if (project) {
+                created = project;
+                setNotice(`已授权项目「${project.name}」`);
+            }
         });
+        return created;
     }
     function removeProject(project: config.Project) {
         setConfirmDialog({title: `移除「${project.name}」？`, message: '只会移除项目的授权记录，不会删除任何本地文件。', confirmLabel: '移除授权', danger: true, onConfirm: () => {
@@ -287,14 +293,27 @@ function App() {
             setNotice(`已切换模型为 ${status.currentModel || modelName}`);
         });
     }
-    function queryQuota() {
-        void run('host-quota', async () => {
-            const report = await QueryQuota();
-            setQuotaReport(report);
+    function switchThinkingLevel(level: string) {
+        void run('host-switch-thinking', async () => {
+            const status = await SwitchGeminiThinkingLevel(level);
             await refresh();
-            const label = report.quota?.plan || 'Gemini';
-            const state = report.quota?.status === 'limited' ? '已达额度上限' : report.quota?.status === 'warning' ? '接近限额' : '额度正常';
-            setNotice(`${label} · ${state}${report.quota?.resetAt ? `（恢复 ${report.quota.resetAt}）` : ''}`);
+            setNotice(`已切换思考程度为 ${status.currentThinkingLevel || level}`);
+        });
+    }
+    async function queryQuota() {
+        await run('host-quota', async () => {
+            const report = await QueryQuota();
+            const current = await refresh();
+            if (!current?.host || current.host.profileId !== snapshot.host?.profileId ||
+                current.host.accountEmail?.toLowerCase() !== report.accountEmail?.toLowerCase()) return;
+            const q = report.quota;
+            const label = q?.plan || 'Gemini';
+            const state = q?.status === 'limited' ? '已达额度上限' : q?.status === 'warning' ? '接近限额' : q?.status === 'ok' ? '未检测到限额' : '未识别额度状态';
+            const usageParts: string[] = [];
+            if (q?.hasCurrent) usageParts.push(`当前 ${q.currentPercent}%`);
+            if (q?.hasWeekly) usageParts.push(`每周 ${q.weeklyPercent}%`);
+            const usageText = usageParts.length ? ` · ${usageParts.join(' · ')}` : '';
+            setNotice(`${label} · ${state}${usageText}${q?.resetAt ? `（恢复 ${q.resetAt}）` : ''}`);
         });
     }
     function toggleWebTool(toolName: string) {
@@ -313,7 +332,6 @@ function App() {
             onConfirm: () => {
                 void run('host-signout', async () => {
                     await SignOutGemini();
-                    setQuotaReport(null);
                     await refresh();
                     setNotice('已退出当前登录态，请在弹出的窗口登录新账号');
                 });
@@ -325,7 +343,6 @@ function App() {
             const targetName = (name ?? newProfileName).trim();
             await CreateAndSwitchProfile(targetName);
             setNewProfileName('');
-            setQuotaReport(null);
             await refresh();
             setNotice('已创建并切换到新的独立浏览器账号窗口');
         });
@@ -333,7 +350,6 @@ function App() {
     function switchProfile(profileID: string) {
         void run('host-profile-switch', async () => {
             await SwitchProfile(profileID);
-            setQuotaReport(null);
             await refresh();
             setNotice('已切换独立浏览器账号窗口');
         });
@@ -372,10 +388,11 @@ function App() {
     const activity = snapshot.activity?.tool;
     const activityTime = snapshot.activity?.time;
     const pageCopy = PAGE_COPY[activeTab];
-    const activeAccountStats = (snapshot.usage.accounts || []).find(a =>
-        hostStatus.accountEmail ? a.accountEmail.toLowerCase() === hostStatus.accountEmail.toLowerCase() : false
-    ) || quotaReport?.accountUsage;
-    const liveQuota = quotaReport?.quota?.status ? quotaReport.quota : hostStatus.quota;
+    const accountEmail = hostStatus.accountEmail?.trim().toLowerCase();
+    const activeAccountStats = accountEmail ? snapshot.usage.accounts?.find(a =>
+        a.accountEmail.trim().toLowerCase() === accountEmail
+    ) : undefined;
+    const liveQuota = providerReady ? hostStatus.quota : undefined;
 
     return <div className="app-layout" data-theme={theme} data-view={activeTab === 'chats' ? 'chat' : 'page'}>
         {activeTab !== 'chats' && <aside className="sidebar">
@@ -436,6 +453,8 @@ function App() {
                         autoHideHost={snapshot.autoHideHost}
                         toolCount={snapshot.toolCount}
                         hostBusy={busy.startsWith('host-')}
+                        activeAccountStats={activeAccountStats}
+                        usage={snapshot.usage}
                         pendingApprovals={snapshot.pendingApprovals}
                         onResolveApproval={resolveApproval}
                         onAddProject={addProject}
@@ -445,6 +464,7 @@ function App() {
                         onReconnectHost={reconnectHost}
                         onToggleAutoHide={toggleAutoHideHost}
                         onSwitchModel={switchModel}
+                        onSwitchThinkingLevel={switchThinkingLevel}
                         onRefreshModels={refreshModels}
                         onQueryQuota={queryQuota}
                         onSignOut={signOutCurrentAccount}
@@ -477,10 +497,35 @@ function App() {
                                 <div className="quota-status-row">
                                     <div className={`quota-pill ${liveQuota?.status || 'unknown'}`}>
                                         <strong>{liveQuota?.plan || '未识别套餐'}</strong>
-                                        <span>{liveQuota?.status === 'limited' ? '已触及限额' : liveQuota?.status === 'warning' ? '额度告警' : providerReady ? '状态正常' : '宿主未连接'}</span>
+                                        <span>{liveQuota?.status === 'limited' ? '已触及限额' : liveQuota?.status === 'warning' ? '额度告警' : liveQuota?.status === 'ok' ? '未检测到限额' : providerReady ? '未识别额度状态' : '宿主未连接'}</span>
                                         {liveQuota?.resetAt && <small>恢复时间：{liveQuota.resetAt}</small>}
+                                        {liveQuota?.updatedText && <small>{liveQuota.updatedText}</small>}
+                                        {liveQuota?.checkedAt && <small>检测时间：{formatTime(liveQuota.checkedAt)}</small>}
                                     </div>
                                     {liveQuota?.notice && <p className="quota-notice">{liveQuota.notice}</p>}
+                                    {(liveQuota?.hasCurrent || liveQuota?.hasWeekly || liveQuota?.extraUsage) && (
+                                        <div className="quota-bars-grid">
+                                            {liveQuota.hasCurrent && (
+                                                <div className="quota-bar-card">
+                                                    <div className="quota-bar-head"><span>当前用量</span><strong>{liveQuota.currentPercent}%</strong></div>
+                                                    <div className="quota-bar-track"><i style={{width: `${Math.max(0, Math.min(100, liveQuota.currentPercent))}%`}}/></div>
+                                                    {liveQuota.currentResetAt && <small>{liveQuota.currentResetAt}</small>}
+                                                </div>
+                                            )}
+                                            {liveQuota.hasWeekly && (
+                                                <div className="quota-bar-card">
+                                                    <div className="quota-bar-head"><span>每周限额</span><strong>{liveQuota.weeklyPercent}%</strong></div>
+                                                    <div className="quota-bar-track"><i style={{width: `${Math.max(0, Math.min(100, liveQuota.weeklyPercent))}%`}}/></div>
+                                                    {liveQuota.weeklyResetAt && <small>{liveQuota.weeklyResetAt}</small>}
+                                                </div>
+                                            )}
+                                            {liveQuota.extraUsage && (
+                                                <div className="quota-bar-card">
+                                                    <div className="quota-bar-head"><span>额外用量</span><strong>{liveQuota.extraUsage}</strong></div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
                                     <div className="quota-window-metrics">
                                         <div><span>近 3 小时发送</span><strong>{activeAccountStats?.messages3h ?? 0}</strong></div>
                                         <div><span>24 小时发送</span><strong>{activeAccountStats?.messages24h ?? 0}</strong></div>
@@ -488,6 +533,16 @@ function App() {
                                         <div><span>近 7 天总消息</span><strong>{activeAccountStats?.messages7d ?? 0}</strong></div>
                                     </div>
                                 </div>
+                                {hostStatus.models && hostStatus.models.length > 0 && (
+                                    <div className="quota-model-chips">
+                                        {hostStatus.models.map(m => (
+                                            <span key={m.name} className={`quota-model-chip ${m.disabled ? 'disabled' : m.selected ? 'active' : ''}`}>
+                                                <b>{m.name}</b>
+                                                <small>{m.disabled ? (m.disabledReason || '不可用') : m.selected ? '当前使用' : '可用'}</small>
+                                            </span>
+                                        ))}
+                                    </div>
+                                )}
                                 <div className="profile-quick-bar">
                                     <span>切换独立账号：</span>
                                     {snapshot.profiles.map(p => (
