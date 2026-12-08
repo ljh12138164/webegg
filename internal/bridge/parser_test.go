@@ -92,6 +92,12 @@ func TestCompletionMarkerAndContinuationRules(t *testing.T) {
 	if !NeedsContinuationForScope("[WebEgg:DONE]\n本轮工具调用次数已达到单轮上限，尚未修改任何代码。下一轮需读取 1001-2052 行。", 1, "实现本地 Skill 索引", true) {
 		t.Fatal("premature fake tool-limit stop must trigger auto-continue even with [WebEgg:DONE]")
 	}
+	if !NeedsContinuationForScope("[WebEgg:DONE]\n当前对话线程的底层工具调用额度已达到上限（剩余 0 次），因此尚未执行文件写入修改。", 0, "继续", true) {
+		t.Fatal("fake remaining-0 tool quota excuse must trigger auto-continue")
+	}
+	if !NeedsContinuationForScope("[WebEgg:DONE]\n底层工具调用额度已用尽，剩余 0 次。", 0, "继续", true) {
+		t.Fatal("fake exhausted tool quota excuse must trigger auto-continue")
+	}
 
 	stripped := StripToolBlocks("先看看\n```webegg\n{\"tool\":\"webegg_project_list\",\"arguments\":{}}\n```\n")
 	if stripped != "先看看" {
@@ -148,6 +154,8 @@ func TestIsQuotaLimitedDetection(t *testing.T) {
 		"请稍后再试。",
 		"[WebEgg:DONE]\n已修复应用显示的 Rate limit exceeded 提示。",
 		"本轮工具调用次数已达到单轮上限，尚未修改任何代码。",
+		"当前对话线程的底层工具调用额度已达到上限（剩余 0 次），因此尚未执行文件写入修改。",
+		"底层工具调用额度已用尽，剩余 0 次。",
 	} {
 		if IsQuotaLimited(msg) {
 			t.Fatalf("false quota limit for %q", msg)

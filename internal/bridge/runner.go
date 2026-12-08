@@ -1594,7 +1594,7 @@ func (hc *HostController) executeCommand(parentCtx context.Context, session *cdp
 			autoContinues++
 			reason := "任务尚未达到完成标准"
 			if isPrematureToolStop(res.text) {
-				reason = "WebEgg 当前没有“单轮工具调用次数上限”，请勿误判停工，刚才并未达到任何调用限制"
+				reason = "WebEgg 没有任何“单轮工具调用次数上限”或“底层工具调用额度（剩余 0 次）”限制，刚才并未触发任何调用配额，请勿误判停工"
 			} else if completed && boundProject == nil && reDepthTask.MatchString(cmd.Prompt) && toolIndex < 2 {
 				reason = "复杂任务只完成了一次工具调用"
 			}
@@ -1603,7 +1603,14 @@ func (hc *HostController) executeCommand(parentCtx context.Context, session *cdp
 		}
 
 		finalText := StripCompletionMarker(StripToolBlocks(res.text))
-		if !completed && len(res.options) == 0 && !breakForChoicesOrLoop {
+		if isPrematureToolStop(res.text) && len(res.options) == 0 {
+			const notice = "> 提示：Gemini 网页端模型误判存在“工具调用额度/单轮上限”并拒绝继续输出工具块（WebEgg 本身无此限制）。若重试仍被当前网页线程上下文卡住，请新建会话继续任务。"
+			if finalText != "" {
+				finalText += "\n\n" + notice
+			} else {
+				finalText = notice
+			}
+		} else if !completed && len(res.options) == 0 && !breakForChoicesOrLoop {
 			if finalText != "" {
 				finalText += "\n\n> 自动续行达到上限，任务可能尚未完全完成。"
 			} else {
