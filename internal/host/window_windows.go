@@ -26,6 +26,9 @@ var (
 	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
 	procAttachThreadInput   = user32.NewProc("AttachThreadInput")
 	procPostMessageW        = user32.NewProc("PostMessageW")
+	procGetWindowRect       = user32.NewProc("GetWindowRect")
+	procSetWindowPos        = user32.NewProc("SetWindowPos")
+	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 )
 
 const (
@@ -34,7 +37,18 @@ const (
 	swRestore        = 9
 	swShowNoActivate = 4
 	wmClose          = 0x0010
+	swpNoZOrder      = 0x0004
+	swpNoActivate    = 0x0010
+	smCxScreen       = 0
+	smCyScreen       = 1
 )
+
+type winRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
 
 func IsProcessAlive(pid int) bool {
 	if pid <= 0 {
@@ -131,6 +145,31 @@ func FocusGeminiWindow(pid int, cached uintptr) (uintptr, error) {
 	}
 	if !isValidWindow(hwnd) {
 		return 0, errors.New("目标 Gemini 窗口已关闭")
+	}
+
+	var rect winRect
+	if ret, _, _ := procGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rect))); ret != 0 {
+		if rect.Left < -2000 || rect.Top < -2000 || rect.Right <= 50 || rect.Bottom <= 50 {
+			w := rect.Right - rect.Left
+			h := rect.Bottom - rect.Top
+			if w < 600 {
+				w = 1280
+			}
+			if h < 400 {
+				h = 860
+			}
+			screenW, _, _ := procGetSystemMetrics.Call(smCxScreen)
+			screenH, _, _ := procGetSystemMetrics.Call(smCyScreen)
+			x := int32(80)
+			y := int32(60)
+			if int32(screenW) > w {
+				x = (int32(screenW) - w) / 2
+			}
+			if int32(screenH) > h {
+				y = (int32(screenH) - h) / 2
+			}
+			procSetWindowPos.Call(uintptr(hwnd), 0, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoZOrder|swpNoActivate)
+		}
 	}
 
 	if iconic, _, _ := procIsIconic.Call(uintptr(hwnd)); iconic != 0 {

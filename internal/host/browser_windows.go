@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -133,8 +134,12 @@ func (m *Manager) EnsureRunning(ctx context.Context) (HostState, error) {
 		return HostState{}, err
 	}
 
-	args := BuildLaunchArgs(m.profileDir, port)
+	startHidden := m.StartHidden()
+	args := BuildLaunchArgsWithOptions(m.profileDir, port, startHidden)
 	cmd := exec.Command(browserPath, args...)
+	if startHidden {
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	}
 	if err := cmd.Start(); err != nil {
 		err = fmt.Errorf("启动浏览器宿主失败: %w", err)
 		m.SetState(StateError, err.Error(), "")
@@ -159,20 +164,32 @@ func (m *Manager) EnsureRunning(ctx context.Context) (HostState, error) {
 	}
 	m.updateHostInfo(state)
 
+	earlyHidden := false
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			m.SetState(StateError, ctx.Err().Error(), "")
 			return HostState{}, ctx.Err()
 		}
+		if startHidden && !earlyHidden && pid > 0 {
+			if hwnd, hideErr := HideGeminiWindow(pid, 0); hideErr == nil {
+				earlyHidden = true
+				m.setHidden(true, hwnd)
+			}
+		}
 		if ProbeCDP(ctx, port) {
+			if startHidden && !earlyHidden && pid > 0 {
+				if hwnd, hideErr := HideGeminiWindow(pid, 0); hideErr == nil {
+					m.setHidden(true, hwnd)
+				}
+			}
 			return state, nil
 		}
 		select {
 		case <-ctx.Done():
 			m.SetState(StateError, ctx.Err().Error(), "")
 			return HostState{}, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 
@@ -196,6 +213,7 @@ func (m *Manager) FocusWindow() error {
 }
 
 func (m *Manager) HideWindow() error {
+	m.SetUserVisible(false)
 	m.mu.RLock()
 	pid := m.status.PID
 	cached := m.hwnd

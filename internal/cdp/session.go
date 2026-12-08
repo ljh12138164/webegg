@@ -28,20 +28,22 @@ type PromptOption struct {
 }
 
 type BridgeEvent struct {
-	Type         string         `json:"type"`
-	TurnID       string         `json:"turnId,omitempty"`
-	Text         string         `json:"text,omitempty"`
-	Thought      string         `json:"thought,omitempty"`
-	Options      []PromptOption `json:"options,omitempty"`
-	State        string         `json:"state,omitempty"`
-	Message      string         `json:"message,omitempty"`
-	URL          string         `json:"url,omitempty"`
-	AccountEmail string         `json:"accountEmail,omitempty"`
-	CurrentModel string         `json:"currentModel,omitempty"`
-	Plan         string         `json:"plan,omitempty"`
-	QuotaStatus  string         `json:"quotaStatus,omitempty"`
-	QuotaNotice  string         `json:"quotaNotice,omitempty"`
-	QuotaResetAt string         `json:"quotaResetAt,omitempty"`
+	Type                 string         `json:"type"`
+	TurnID               string         `json:"turnId,omitempty"`
+	Text                 string         `json:"text,omitempty"`
+	Thought              string         `json:"thought,omitempty"`
+	Options              []PromptOption `json:"options,omitempty"`
+	State                string         `json:"state,omitempty"`
+	Message              string         `json:"message,omitempty"`
+	URL                  string         `json:"url,omitempty"`
+	AccountEmail         string         `json:"accountEmail,omitempty"`
+	CurrentModel         string         `json:"currentModel,omitempty"`
+	CurrentThinkingLevel string         `json:"currentThinkingLevel,omitempty"`
+	Plan                 string         `json:"plan,omitempty"`
+	QuotaStatus          string         `json:"quotaStatus,omitempty"`
+	QuotaNotice          string         `json:"quotaNotice,omitempty"`
+	QuotaResetAt         string         `json:"quotaResetAt,omitempty"`
+	QuotaLimited         bool           `json:"quotaLimited,omitempty"`
 }
 
 type SessionState string
@@ -340,6 +342,23 @@ func (s *Session) InsertText(ctx context.Context, text string) error {
 	return client.Call(ctx, "Input.insertText", map[string]string{"text": text}, nil)
 }
 
+func (s *Session) Click(ctx context.Context, x, y float64) error {
+	client := s.currentClient()
+	if client == nil {
+		return ErrClientClosed
+	}
+	for _, event := range []map[string]any{
+		{"type": "mouseMoved", "x": x, "y": y},
+		{"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
+		{"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
+	} {
+		if err := client.Call(ctx, "Input.dispatchMouseEvent", event, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Session) PressEnter(ctx context.Context) error {
 	client := s.currentClient()
 	if client == nil {
@@ -379,6 +398,14 @@ func (s *Session) PressEnter(ctx context.Context) error {
 }
 
 func (s *Session) Evaluate(ctx context.Context, expression string, out any) error {
+	return s.evaluate(ctx, expression, false, out)
+}
+
+func (s *Session) EvaluateWithUserGesture(ctx context.Context, expression string, out any) error {
+	return s.evaluate(ctx, expression, true, out)
+}
+
+func (s *Session) evaluate(ctx context.Context, expression string, userGesture bool, out any) error {
 	client := s.currentClient()
 	if client == nil {
 		return ErrClientClosed
@@ -397,11 +424,15 @@ func (s *Session) Evaluate(ctx context.Context, expression string, out any) erro
 			} `json:"exception"`
 		} `json:"exceptionDetails"`
 	}
-	err := client.Call(ctx, "Runtime.evaluate", map[string]any{
+	params := map[string]any{
 		"expression":    expression,
 		"awaitPromise":  true,
 		"returnByValue": true,
-	}, &evalResp)
+	}
+	if userGesture {
+		params["userGesture"] = true
+	}
+	err := client.Call(ctx, "Runtime.evaluate", params, &evalResp)
 	if err != nil {
 		return err
 	}
@@ -479,7 +510,7 @@ func (s *Session) UploadFiles(ctx context.Context, files []string, triggerJS str
 	}()
 
 	if strings.TrimSpace(triggerJS) != "" {
-		_ = s.Evaluate(ctx, triggerJS, nil)
+		_ = s.EvaluateWithUserGesture(ctx, triggerJS, nil)
 	}
 
 	var backendNodeID int
@@ -510,16 +541,40 @@ func (s *Session) UploadFiles(ctx context.Context, files []string, triggerJS str
 	var queryResp struct {
 		NodeID int `json:"nodeId"`
 	}
-	if err := client.Call(ctx, "DOM.querySelector", map[string]any{
-		"nodeId":   docResp.Root.NodeID,
-		"selector": `input[type="file"]`,
-	}, &queryResp); err != nil || queryResp.NodeID == 0 {
-		return errors.New("未能定位 Gemini 文件上传控件，请确认页面已加载完成")
+	if hasMediaFile(files) {
+		_ = client.Call(ctx, "DOM.querySelector", map[string]any{
+			"nodeId":   docResp.Root.NodeID,
+			"selector": `input[type="file"][accept*="image"]`,
+		}, &queryResp)
 	}
-	return client.Call(ctx, "DOM.setFileInputFiles", map[string]any{
+	if queryResp.NodeID == 0 {
+		if err := client.Call(ctx, "DOM.querySelector", map[string]any{
+			"nodeId":   docResp.Root.NodeID,
+			"selector": `input[type="file"]`,
+		}, &queryResp); err != nil || queryResp.NodeID == 0 {
+			return errors.New("未能定位 Gemini 文件上传控件，请确认页面已加载完成")
+		}
+	}
+	if err := client.Call(ctx, "DOM.setFileInputFiles", map[string]any{
 		"nodeId": queryResp.NodeID,
 		"files":  files,
-	}, nil)
+	}, nil); err != nil {
+		return err
+	}
+	_ = s.Evaluate(ctx, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }))`, nil)
+	return nil
+}
+
+func hasMediaFile(files []string) bool {
+	for _, f := range files {
+		lower := strings.ToLower(strings.TrimSpace(f))
+		for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif", ".mp4", ".mov", ".webm"} {
+			if strings.HasSuffix(lower, ext) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Session) handleFileChooserOpened(_ string, raw json.RawMessage) {
@@ -584,6 +639,209 @@ func dialBrowserClient(ctx context.Context, port int) (*Client, error) {
 	return Dial(reqCtx, ver.WebSocketDebuggerURL)
 }
 
+type UsagePageInfo struct {
+	Plan           string `json:"plan"`
+	CurrentPercent int    `json:"currentPercent"`
+	HasCurrent     bool   `json:"hasCurrent"`
+	CurrentResetAt string `json:"currentResetAt"`
+	WeeklyPercent  int    `json:"weeklyPercent"`
+	HasWeekly      bool   `json:"hasWeekly"`
+	WeeklyResetAt  string `json:"weeklyResetAt"`
+	ExtraUsage     string `json:"extraUsage"`
+	UpdatedText    string `json:"updatedText"`
+	Notice         string `json:"notice"`
+}
+
+func (s *Session) FetchUsagePage(ctx context.Context) (UsagePageInfo, error) {
+	if s.port <= 0 {
+		return UsagePageInfo{}, errors.New("无效的 CDP 调试端口")
+	}
+	browserClient, err := dialBrowserClient(ctx, s.port)
+	if err != nil {
+		return UsagePageInfo{}, err
+	}
+	defer browserClient.Close()
+
+	var created struct {
+		TargetID string `json:"targetId"`
+	}
+	createCtx, cancelCreate := context.WithTimeout(ctx, 4*time.Second)
+	err = browserClient.Call(createCtx, "Target.createTarget", map[string]any{
+		"url":    "https://gemini.google.com/usage",
+		"hidden": true,
+	}, &created)
+	cancelCreate()
+	if err != nil || created.TargetID == "" {
+		fallbackCtx, cancelFallback := context.WithTimeout(ctx, 4*time.Second)
+		err = browserClient.Call(fallbackCtx, "Target.createTarget", map[string]any{
+			"url":        "https://gemini.google.com/usage",
+			"background": true,
+			"focus":      false,
+		}, &created)
+		cancelFallback()
+	}
+	if err != nil || created.TargetID == "" {
+		if err != nil {
+			return UsagePageInfo{}, err
+		}
+		return UsagePageInfo{}, errors.New("未能创建后台用量页面标签")
+	}
+	defer func() {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = browserClient.Call(closeCtx, "Target.closeTarget", map[string]string{"targetId": created.TargetID}, nil)
+		cancelClose()
+	}()
+
+	var wsURL string
+	findDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(findDeadline) {
+		targets, fetchErr := FetchTargets(ctx, s.port)
+		if fetchErr == nil {
+			for _, t := range targets {
+				if t.ID == created.TargetID && strings.TrimSpace(t.WebSocketDebuggerURL) != "" {
+					wsURL = t.WebSocketDebuggerURL
+					break
+				}
+			}
+			if wsURL != "" {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return UsagePageInfo{}, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	if wsURL == "" {
+		return UsagePageInfo{}, errors.New("未能连接后台用量页面")
+	}
+
+	pageClient, err := Dial(ctx, wsURL)
+	if err != nil {
+		return UsagePageInfo{}, err
+	}
+	defer pageClient.Close()
+
+	const extractExpr = `(() => {
+		const root = document.querySelector('[data-usage-island-root]') || document.querySelector('main') || document.body;
+		if (!root) return { ready: false };
+		const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+		const header = root.querySelector('header');
+		const headerText = header ? (header.innerText || '') : '';
+		let plan = '';
+		if (/\bULTRA\b/i.test(headerText)) plan = 'Google AI Ultra';
+		else if (/\bPRO\b/i.test(headerText)) plan = 'Google AI Pro';
+		else if (/\bFREE\b|标准版/i.test(headerText)) plan = 'Gemini 标准版';
+
+		const parseSection = (sel) => {
+			const el = root.querySelector(sel);
+			if (!el) return { found: false, percent: 0, resetAt: '' };
+			const txt = String(el.innerText || el.textContent || '');
+			const pctMatch = txt.match(/(\d{1,3})\s*%/);
+			const resetMatch = txt.match(/(?:重置时间|Resets?(?:\s+at)?)\s*[:：]?\s*([^\r\n]+)/i);
+			let percent = pctMatch ? Number.parseInt(pctMatch[1], 10) : 0;
+			if (Number.isNaN(percent)) percent = 0;
+			if (percent < 0) percent = 0;
+			if (percent > 100) percent = 100;
+			return {
+				found: Boolean(pctMatch || resetMatch),
+				percent,
+				resetAt: resetMatch ? clean(resetMatch[1]) : '',
+			};
+		};
+
+		const cur = parseSection('[data-testid="current-usage"]');
+		const weekly = parseSection('[data-testid="weekly-usage"]');
+		const updatedEl = root.querySelector('[data-testid="usage-updated"]');
+		const updatedText = updatedEl ? clean(updatedEl.innerText || updatedEl.textContent) : '';
+		const extraEl = root.querySelector('[data-testid="extra-usage-row"]');
+		let extraUsage = '';
+		if (extraEl) {
+			extraUsage = clean(String(extraEl.innerText || '').replace(/(?:额外用量|Extra usage|arrow_forward_ios|chevron_right)/gi, ''));
+		}
+		const hasData = cur.found || weekly.found;
+		return {
+			ready: hasData,
+			hasHeader: Boolean(header && headerText.trim()),
+			plan,
+			currentPercent: cur.percent,
+			hasCurrent: cur.found,
+			currentResetAt: cur.resetAt,
+			weeklyPercent: weekly.percent,
+			hasWeekly: weekly.found,
+			weeklyResetAt: weekly.resetAt,
+			extraUsage,
+			updatedText,
+		};
+	})()`
+
+	var lastInfo UsagePageInfo
+	var gotHeader bool
+	headerTime := time.Time{}
+	deadline := time.Now().Add(7 * time.Second)
+	for time.Now().Before(deadline) {
+		var evalResp struct {
+			Result struct {
+				Value json.RawMessage `json:"value"`
+			} `json:"result"`
+		}
+		evalCtx, cancelEval := context.WithTimeout(ctx, 2*time.Second)
+		callErr := pageClient.Call(evalCtx, "Runtime.evaluate", map[string]any{
+			"expression":    extractExpr,
+			"returnByValue": true,
+		}, &evalResp)
+		cancelEval()
+		if callErr == nil && len(evalResp.Result.Value) > 0 {
+			var parsed struct {
+				Ready          bool   `json:"ready"`
+				HasHeader      bool   `json:"hasHeader"`
+				Plan           string `json:"plan"`
+				CurrentPercent int    `json:"currentPercent"`
+				HasCurrent     bool   `json:"hasCurrent"`
+				CurrentResetAt string `json:"currentResetAt"`
+				WeeklyPercent  int    `json:"weeklyPercent"`
+				HasWeekly      bool   `json:"hasWeekly"`
+				WeeklyResetAt  string `json:"weeklyResetAt"`
+				ExtraUsage     string `json:"extraUsage"`
+				UpdatedText    string `json:"updatedText"`
+			}
+			if json.Unmarshal(evalResp.Result.Value, &parsed) == nil {
+				lastInfo = UsagePageInfo{
+					Plan:           parsed.Plan,
+					CurrentPercent: parsed.CurrentPercent,
+					HasCurrent:     parsed.HasCurrent,
+					CurrentResetAt: parsed.CurrentResetAt,
+					WeeklyPercent:  parsed.WeeklyPercent,
+					HasWeekly:      parsed.HasWeekly,
+					WeeklyResetAt:  parsed.WeeklyResetAt,
+					ExtraUsage:     parsed.ExtraUsage,
+					UpdatedText:    parsed.UpdatedText,
+				}
+				if parsed.Ready {
+					return lastInfo, nil
+				}
+				if parsed.HasHeader && !gotHeader {
+					gotHeader = true
+					headerTime = time.Now()
+				}
+				if gotHeader && parsed.Plan != "" && time.Since(headerTime) > 2500*time.Millisecond {
+					return lastInfo, nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return UsagePageInfo{}, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	if lastInfo.Plan != "" || lastInfo.HasCurrent || lastInfo.HasWeekly {
+		return lastInfo, nil
+	}
+	return UsagePageInfo{}, errors.New("未能从 Gemini 用量限额页面读取到额度数据")
+}
+
 func CreateTarget(ctx context.Context, port int, targetURL string) (string, error) {
 	browserClient, err := dialBrowserClient(ctx, port)
 	if err != nil {
@@ -597,8 +855,10 @@ func CreateTarget(ctx context.Context, port int, targetURL string) (string, erro
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := browserClient.Call(callCtx, "Target.createTarget", map[string]any{
-		"url":       targetURL,
-		"newWindow": true,
+		"url":        targetURL,
+		"newWindow":  true,
+		"background": true,
+		"focus":      false,
 	}, &result); err != nil {
 		return "", err
 	}

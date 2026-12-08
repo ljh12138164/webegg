@@ -156,6 +156,13 @@ func TestSetMetadataPreservesModelsWhenNil(t *testing.T) {
 	if len(st.Models) != 2 {
 		t.Fatalf("expected cached models to be preserved when models=nil, got %#v", st.Models)
 	}
+	mgr.SetQuota(QuotaInfo{Plan: "Pro", Status: "limited"})
+	mgr.SetAttachments([]string{"old.png"})
+	mgr.SetMetadata("other@example.com", "", nil)
+	st = mgr.Status()
+	if st.Quota != (QuotaInfo{}) || st.CurrentModel != "" || len(st.Models) != 0 || len(st.Attachments) != 0 {
+		t.Fatalf("account change retained previous account metadata: %#v", st)
+	}
 }
 
 func TestMultiInstanceRegistryAndPartialShutdown(t *testing.T) {
@@ -244,13 +251,85 @@ func TestProfilePathsAndSwitchProfileIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr.SetMetadata("first@example.com", "Neon 高", []ModelOption{{Name: "Neon 高", Selected: true}})
+	mgr.SetMetadata("first@example.com", "Neon 高", []ModelOption{{Name: "Neon 高", Selected: true}, {Name: "4 Carbon", Disabled: true, DisabledReason: "已达额度上限"}})
+	if stBefore := mgr.Status(); len(stBefore.Models) != 2 || !stBefore.Models[1].Disabled || stBefore.Models[1].DisabledReason != "已达额度上限" {
+		t.Fatalf("expected disabled model metadata preserved, got %#v", stBefore.Models)
+	}
+	mgr.SetThinking("高", []ModelOption{{Name: "低"}, {Name: "高", Selected: true}})
 	mgr.SetQuota(QuotaInfo{Plan: "Google AI Pro", Status: "ok"})
 	mgr.SwitchProfilePaths("acc_demo", pDir, pState)
 
 	st := mgr.Status()
-	if st.ProfileID != "acc_demo" || st.ProfileDir != pDir || st.AccountEmail != "" || len(st.Models) != 0 || st.Quota.Plan != "" {
+	if st.ProfileID != "acc_demo" || st.ProfileDir != pDir || st.AccountEmail != "" || len(st.Models) != 0 || st.CurrentThinkingLevel != "" || len(st.ThinkingLevels) != 0 || st.Quota.Plan != "" {
 		t.Fatalf("expected isolated clean status after SwitchProfilePaths, got %#v", st)
+	}
+}
+
+func TestQuotaUsagePagePreservedAndModelNormalized(t *testing.T) {
+	mgr, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetQuota(QuotaInfo{
+		Plan:           "Google AI Pro",
+		Status:         "ok",
+		CurrentPercent: 18,
+		HasCurrent:     true,
+		CurrentResetAt: "重置时间：18:00",
+		WeeklyPercent:  42,
+		HasWeekly:      true,
+		WeeklyResetAt:  "重置时间：下周一",
+		ExtraUsage:     "已关闭",
+		Source:         "usage_page",
+	})
+	mgr.SetQuota(QuotaInfo{
+		Plan:   "Gemini 标准版",
+		Status: "ok",
+		Source: "dom",
+	})
+	q := mgr.Status().Quota
+	if q.Plan != "Google AI Pro" || q.CurrentPercent != 18 || q.WeeklyPercent != 42 || q.Source != "usage_page" {
+		t.Fatalf("expected usage_page quota preserved over passive dom update, got %#v", q)
+	}
+
+	mgr.SetMetadata("u@example.com", "Neon", []ModelOption{
+		{Name: "4 Hydrogen", Description: "日常帮助"},
+		{Name: "4 Neon", Description: "更深入的分析", Selected: true},
+	})
+	if got := mgr.Status().CurrentModel; got != "4 Neon" {
+		t.Fatalf("expected CurrentModel normalized to %q, got %q", "4 Neon", got)
+	}
+}
+
+func TestBuildLaunchArgsHiddenAndVisibilityState(t *testing.T) {
+	profileDir := `C:\Users\demo\AppData\Local\WebEgg\gemini-cdp-profile`
+	hiddenArgs := BuildLaunchArgsWithOptions(profileDir, 9222, true)
+	if !containsArg(hiddenArgs, "--window-position=-32000,-32000") {
+		t.Fatalf("expected off-screen launch position when startHidden=true, got %v", hiddenArgs)
+	}
+	shownArgs := BuildLaunchArgsWithOptions(profileDir, 9222, false)
+	if containsArg(shownArgs, "--window-position=-32000,-32000") {
+		t.Fatalf("did not expect off-screen launch position when startHidden=false, got %v", shownArgs)
+	}
+
+	mgr, err := NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.StartHidden() {
+		t.Fatal("expected Manager StartHidden default true")
+	}
+	mgr.SetStartHidden(false)
+	if mgr.StartHidden() {
+		t.Fatal("expected StartHidden=false after update")
+	}
+	mgr.SetUserVisible(true)
+	if !mgr.UserVisible() {
+		t.Fatal("expected UserVisible=true")
+	}
+	mgr.SwitchProfilePaths("acc_next", profileDir, filepath.Join(filepath.Dir(profileDir), "next-state.json"))
+	if mgr.UserVisible() {
+		t.Fatal("expected UserVisible reset to false on SwitchProfilePaths")
 	}
 }
 

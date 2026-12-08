@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -248,6 +249,7 @@ func TestSessionUploadFilesAndSignOut(t *testing.T) {
 	var calls []string
 	var interceptDisabledAfter bool
 	var uploadedFiles []string
+	var triggerUsedUserGesture bool
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -283,6 +285,12 @@ func TestSessionUploadFilesAndSignOut(t *testing.T) {
 			mu.Unlock()
 
 			if req.Method == "Runtime.evaluate" {
+				rawParams, _ := json.Marshal(req.Params)
+				if strings.Contains(string(rawParams), `"userGesture":true`) {
+					mu.Lock()
+					triggerUsedUserGesture = true
+					mu.Unlock()
+				}
 				_ = conn.WriteJSON(map[string]any{
 					"method": "Page.fileChooserOpened",
 					"params": map[string]any{"backendNodeId": 77, "mode": "selectMultiple"},
@@ -310,8 +318,8 @@ func TestSessionUploadFilesAndSignOut(t *testing.T) {
 	if err := session.UploadFiles(ctx, []string{`C:\demo\a.go`}, `void 0`); err != nil {
 		t.Fatal(err)
 	}
-	if !interceptDisabledAfter || len(uploadedFiles) != 1 || uploadedFiles[0] != `C:\demo\a.go` {
-		t.Fatalf("unexpected upload flow: interceptDisabled=%v files=%#v", interceptDisabledAfter, uploadedFiles)
+	if !interceptDisabledAfter || !triggerUsedUserGesture || len(uploadedFiles) != 1 || uploadedFiles[0] != `C:\demo\a.go` {
+		t.Fatalf("unexpected upload flow: interceptDisabled=%v userGesture=%v files=%#v", interceptDisabledAfter, triggerUsedUserGesture, uploadedFiles)
 	}
 
 	if err := session.ClearSessionAndSignOut(ctx, "https://accounts.google.com/Logout"); err != nil {
@@ -327,5 +335,214 @@ func TestSessionUploadFilesAndSignOut(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected CDP method %q in calls: %s", want, joined)
 		}
+	}
+}
+
+func TestSessionUploadFilesImageFallback(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	var mu sync.Mutex
+	var queriedSelectors []string
+	var setNodeID int
+	var uploadedFiles []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req rpcRequest
+			if err := json.Unmarshal(data, &req); err != nil {
+				return
+			}
+			switch req.Method {
+			case "DOM.getDocument":
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{"root": map[string]any{"nodeId": 1}}})
+			case "DOM.querySelector":
+				var p struct {
+					Selector string `json:"selector"`
+				}
+				rawParams, _ := json.Marshal(req.Params)
+				_ = json.Unmarshal(rawParams, &p)
+				mu.Lock()
+				queriedSelectors = append(queriedSelectors, p.Selector)
+				mu.Unlock()
+				nodeID := 0
+				if p.Selector == `input[type="file"][accept*="image"]` {
+					nodeID = 42
+				}
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{"nodeId": nodeID}})
+			case "DOM.setFileInputFiles":
+				var p struct {
+					NodeID int      `json:"nodeId"`
+					Files  []string `json:"files"`
+				}
+				rawParams, _ := json.Marshal(req.Params)
+				_ = json.Unmarshal(rawParams, &p)
+				mu.Lock()
+				setNodeID = p.NodeID
+				uploadedFiles = p.Files
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{}})
+			default:
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{}})
+			}
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, wsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session := NewSession(0, "")
+	session.client = client
+	session.state = SessionReady
+
+	if err := session.UploadFiles(ctx, []string{`C:\demo\shot.png`}, `void 0`); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queriedSelectors) == 0 || queriedSelectors[0] != `input[type="file"][accept*="image"]` {
+		t.Fatalf("expected image input selector query first, got %#v", queriedSelectors)
+	}
+	if setNodeID != 42 || len(uploadedFiles) != 1 || uploadedFiles[0] != `C:\demo\shot.png` {
+		t.Fatalf("unexpected fallback upload: nodeId=%d files=%#v", setNodeID, uploadedFiles)
+	}
+}
+
+func TestFetchUsagePageUsesHiddenTarget(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	var mu sync.Mutex
+	var createParams map[string]any
+	var closedTargetID string
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsBase := "ws" + strings.TrimPrefix(server.URL, "http")
+		switch r.URL.Path {
+		case "/json/version":
+			_, _ = w.Write([]byte(`{"webSocketDebuggerUrl":"` + wsBase + `/devtools/browser"}`))
+		case "/json/list":
+			_, _ = w.Write([]byte(`[{"id":"usage-1","type":"page","url":"https://gemini.google.com/usage","webSocketDebuggerUrl":"` + wsBase + `/devtools/page/usage-1"}]`))
+		case "/devtools/browser":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				_, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var req rpcRequest
+				if err := json.Unmarshal(data, &req); err != nil {
+					return
+				}
+				switch req.Method {
+				case "Target.createTarget":
+					rawParams, _ := json.Marshal(req.Params)
+					var p map[string]any
+					_ = json.Unmarshal(rawParams, &p)
+					mu.Lock()
+					createParams = p
+					mu.Unlock()
+					_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{"targetId": "usage-1"}})
+				case "Target.closeTarget":
+					rawParams, _ := json.Marshal(req.Params)
+					var p struct {
+						TargetID string `json:"targetId"`
+					}
+					_ = json.Unmarshal(rawParams, &p)
+					mu.Lock()
+					closedTargetID = p.TargetID
+					mu.Unlock()
+					_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{"success": true}})
+				default:
+					_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{}})
+				}
+			}
+		case "/devtools/page/usage-1":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				_, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var req rpcRequest
+				if err := json.Unmarshal(data, &req); err != nil {
+					return
+				}
+				if req.Method == "Runtime.evaluate" {
+					_ = conn.WriteJSON(map[string]any{
+						"id": req.ID,
+						"result": map[string]any{
+							"result": map[string]any{
+								"value": map[string]any{
+									"ready":          true,
+									"hasHeader":      true,
+									"plan":           "Google AI Pro",
+									"currentPercent": 0,
+									"hasCurrent":     true,
+									"currentResetAt": "重置时间：15:56",
+									"weeklyPercent":  10,
+									"hasWeekly":      true,
+									"weeklyResetAt":  "重置时间：12月14日12:56",
+									"extraUsage":     "已关闭",
+									"updatedText":    "刚刚更新",
+								},
+							},
+						},
+					})
+					continue
+				}
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	parts := strings.Split(strings.TrimPrefix(server.URL, "http://"), ":")
+	port, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session := NewSession(port, "")
+	info, err := session.FetchUsagePage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if hiddenVal, ok := createParams["hidden"].(bool); !ok || !hiddenVal {
+		t.Fatalf("expected Target.createTarget with hidden=true, got %#v", createParams)
+	}
+	if closedTargetID != "usage-1" {
+		t.Fatalf("expected usage-1 target closed, got %q", closedTargetID)
+	}
+	if info.Plan != "Google AI Pro" || !info.HasWeekly || info.WeeklyPercent != 10 {
+		t.Fatalf("unexpected usage info: %#v", info)
 	}
 }

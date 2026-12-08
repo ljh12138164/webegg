@@ -28,17 +28,28 @@ const (
 var ErrNoBrowserFound = errors.New("未在本机找到 Chrome 或 Microsoft Edge 浏览器")
 
 type ModelOption struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Selected    bool   `json:"selected"`
+	Name           string `json:"name"`
+	Description    string `json:"description,omitempty"`
+	Selected       bool   `json:"selected"`
+	Disabled       bool   `json:"disabled,omitempty"`
+	DisabledReason string `json:"disabledReason,omitempty"`
 }
 
 type QuotaInfo struct {
-	Plan      string `json:"plan,omitempty"`
-	Status    string `json:"status,omitempty"`
-	Notice    string `json:"notice,omitempty"`
-	ResetAt   string `json:"resetAt,omitempty"`
-	CheckedAt string `json:"checkedAt,omitempty"`
+	Plan           string `json:"plan,omitempty"`
+	Status         string `json:"status,omitempty"`
+	Notice         string `json:"notice,omitempty"`
+	ResetAt        string `json:"resetAt,omitempty"`
+	CheckedAt      string `json:"checkedAt,omitempty"`
+	CurrentPercent int    `json:"currentPercent"`
+	HasCurrent     bool   `json:"hasCurrent,omitempty"`
+	CurrentResetAt string `json:"currentResetAt,omitempty"`
+	WeeklyPercent  int    `json:"weeklyPercent"`
+	HasWeekly      bool   `json:"hasWeekly,omitempty"`
+	WeeklyResetAt  string `json:"weeklyResetAt,omitempty"`
+	ExtraUsage     string `json:"extraUsage,omitempty"`
+	UpdatedText    string `json:"updatedText,omitempty"`
+	Source         string `json:"source,omitempty"`
 }
 
 type WebToolOption struct {
@@ -47,22 +58,24 @@ type WebToolOption struct {
 }
 
 type Status struct {
-	State        string          `json:"state"`
-	Error        string          `json:"error,omitempty"`
-	ProfileID    string          `json:"profileId,omitempty"`
-	BrowserPath  string          `json:"browserPath,omitempty"`
-	ProfileDir   string          `json:"profileDir,omitempty"`
-	Port         int             `json:"port,omitempty"`
-	PID          int             `json:"pid,omitempty"`
-	URL          string          `json:"url,omitempty"`
-	LastSeen     string          `json:"lastSeen,omitempty"`
-	Hidden       bool            `json:"hidden"`
-	AccountEmail string          `json:"accountEmail,omitempty"`
-	CurrentModel string          `json:"currentModel,omitempty"`
-	Models       []ModelOption   `json:"models,omitempty"`
-	Quota        QuotaInfo       `json:"quota"`
-	WebTools     []WebToolOption `json:"webTools,omitempty"`
-	Attachments  []string        `json:"attachments,omitempty"`
+	State                string          `json:"state"`
+	Error                string          `json:"error,omitempty"`
+	ProfileID            string          `json:"profileId,omitempty"`
+	BrowserPath          string          `json:"browserPath,omitempty"`
+	ProfileDir           string          `json:"profileDir,omitempty"`
+	Port                 int             `json:"port,omitempty"`
+	PID                  int             `json:"pid,omitempty"`
+	URL                  string          `json:"url,omitempty"`
+	LastSeen             string          `json:"lastSeen,omitempty"`
+	Hidden               bool            `json:"hidden"`
+	AccountEmail         string          `json:"accountEmail,omitempty"`
+	CurrentModel         string          `json:"currentModel,omitempty"`
+	Models               []ModelOption   `json:"models,omitempty"`
+	CurrentThinkingLevel string          `json:"currentThinkingLevel,omitempty"`
+	ThinkingLevels       []ModelOption   `json:"thinkingLevels,omitempty"`
+	Quota                QuotaInfo       `json:"quota"`
+	WebTools             []WebToolOption `json:"webTools,omitempty"`
+	Attachments          []string        `json:"attachments,omitempty"`
 }
 
 type HostState struct {
@@ -76,6 +89,8 @@ type Manager struct {
 	mu           sync.RWMutex
 	status       Status
 	hwnd         uintptr
+	startHidden  bool
+	userVisible  bool
 	statePath    string
 	profileDir   string
 	instancesDir string
@@ -95,13 +110,15 @@ func NewManager() (*Manager, error) {
 	}
 	return &Manager{
 		status: Status{
-			State:       StateStopped,
-			ProfileID:   "default",
-			ProfileDir:  profileDir,
-			Models:      []ModelOption{},
-			WebTools:    []WebToolOption{},
-			Attachments: []string{},
+			State:          StateStopped,
+			ProfileID:      "default",
+			ProfileDir:     profileDir,
+			Models:         []ModelOption{},
+			ThinkingLevels: []ModelOption{},
+			WebTools:       []WebToolOption{},
+			Attachments:    []string{},
 		},
+		startHidden:  true,
 		statePath:    statePath,
 		profileDir:   profileDir,
 		instancesDir: filepath.Join(filepath.Dir(statePath), "instances"),
@@ -127,6 +144,11 @@ func cloneStatus(src Status) Status {
 		status.Models = append([]ModelOption(nil), src.Models...)
 	} else {
 		status.Models = []ModelOption{}
+	}
+	if len(src.ThinkingLevels) > 0 {
+		status.ThinkingLevels = append([]ModelOption(nil), src.ThinkingLevels...)
+	} else {
+		status.ThinkingLevels = []ModelOption{}
 	}
 	if len(src.WebTools) > 0 {
 		status.WebTools = append([]WebToolOption(nil), src.WebTools...)
@@ -154,13 +176,15 @@ func (m *Manager) SwitchProfilePaths(profileID, profileDir, statePath string) {
 	m.statePath = statePath
 	m.instancesDir = instancesDir
 	m.hwnd = 0
+	m.userVisible = false
 	m.status = Status{
-		State:       StateStopped,
-		ProfileID:   profileID,
-		ProfileDir:  profileDir,
-		Models:      []ModelOption{},
-		WebTools:    []WebToolOption{},
-		Attachments: []string{},
+		State:          StateStopped,
+		ProfileID:      profileID,
+		ProfileDir:     profileDir,
+		Models:         []ModelOption{},
+		ThinkingLevels: []ModelOption{},
+		WebTools:       []WebToolOption{},
+		Attachments:    []string{},
 	}
 	fn := m.onStatusFunc
 	snapshot := cloneStatus(m.status)
@@ -174,6 +198,23 @@ func (m *Manager) SetQuota(q QuotaInfo) {
 	m.mu.Lock()
 	if q.Plan == "" {
 		q.Plan = m.status.Quota.Plan
+	}
+	if q.Source != "usage_page" && m.status.Quota.Source == "usage_page" {
+		if m.status.Quota.Plan != "" {
+			q.Plan = m.status.Quota.Plan
+		}
+		q.CurrentPercent = m.status.Quota.CurrentPercent
+		q.HasCurrent = m.status.Quota.HasCurrent
+		q.CurrentResetAt = m.status.Quota.CurrentResetAt
+		q.WeeklyPercent = m.status.Quota.WeeklyPercent
+		q.HasWeekly = m.status.Quota.HasWeekly
+		q.WeeklyResetAt = m.status.Quota.WeeklyResetAt
+		q.ExtraUsage = m.status.Quota.ExtraUsage
+		q.UpdatedText = m.status.Quota.UpdatedText
+		q.Source = m.status.Quota.Source
+		if q.ResetAt == "" {
+			q.ResetAt = m.status.Quota.ResetAt
+		}
 	}
 	changed := m.status.Quota != q
 	if changed {
@@ -220,6 +261,8 @@ func (m *Manager) ClearAccountMetadata() {
 	m.status.AccountEmail = ""
 	m.status.CurrentModel = ""
 	m.status.Models = []ModelOption{}
+	m.status.CurrentThinkingLevel = ""
+	m.status.ThinkingLevels = []ModelOption{}
 	m.status.Quota = QuotaInfo{}
 	m.status.WebTools = []WebToolOption{}
 	m.status.Attachments = []string{}
@@ -231,15 +274,45 @@ func (m *Manager) ClearAccountMetadata() {
 	}
 }
 
+func (m *Manager) SetThinking(currentLevel string, levels []ModelOption) {
+	m.mu.Lock()
+	changed := false
+	currentLevel = strings.TrimSpace(currentLevel)
+	if currentLevel != "" && m.status.CurrentThinkingLevel != currentLevel {
+		m.status.CurrentThinkingLevel = currentLevel
+		changed = true
+	} else if levels != nil && len(levels) == 0 && m.status.CurrentThinkingLevel != "" {
+		m.status.CurrentThinkingLevel = ""
+		changed = true
+	}
+	if levels != nil {
+		copied := make([]ModelOption, len(levels))
+		copy(copied, levels)
+		m.status.ThinkingLevels = copied
+		changed = true
+	}
+	fn := m.onStatusFunc
+	snapshot := cloneStatus(m.status)
+	m.mu.Unlock()
+	if changed && fn != nil {
+		fn(snapshot)
+	}
+}
+
 func (m *Manager) SetMetadata(accountEmail, currentModel string, models []ModelOption) {
 	m.mu.Lock()
 	changed := false
-	if accountEmail != "" && m.status.AccountEmail != accountEmail {
+	if accountEmail != "" && !strings.EqualFold(m.status.AccountEmail, accountEmail) {
+		if m.status.AccountEmail != "" {
+			m.status.Quota = QuotaInfo{}
+			m.status.CurrentModel = ""
+			m.status.Models = []ModelOption{}
+			m.status.CurrentThinkingLevel = ""
+			m.status.ThinkingLevels = []ModelOption{}
+			m.status.Attachments = []string{}
+			m.status.WebTools = []WebToolOption{}
+		}
 		m.status.AccountEmail = accountEmail
-		changed = true
-	}
-	if currentModel != "" && m.status.CurrentModel != currentModel {
-		m.status.CurrentModel = currentModel
 		changed = true
 	}
 	if models != nil {
@@ -247,6 +320,20 @@ func (m *Manager) SetMetadata(accountEmail, currentModel string, models []ModelO
 		copy(copied, models)
 		m.status.Models = copied
 		changed = true
+	}
+	if currentModel != "" {
+		lower := strings.ToLower(strings.TrimSpace(currentModel))
+		for _, opt := range m.status.Models {
+			optLower := strings.ToLower(opt.Name)
+			if optLower == lower || strings.Contains(optLower, lower) || (opt.Description != "" && strings.EqualFold(opt.Description, currentModel)) {
+				currentModel = opt.Name
+				break
+			}
+		}
+		if m.status.CurrentModel != currentModel {
+			m.status.CurrentModel = currentModel
+			changed = true
+		}
 	}
 	fn := m.onStatusFunc
 	snapshot := cloneStatus(m.status)
@@ -304,9 +391,38 @@ func (m *Manager) updateHostInfo(state HostState) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) SetStartHidden(enabled bool) {
+	m.mu.Lock()
+	m.startHidden = enabled
+	m.mu.Unlock()
+}
+
+func (m *Manager) StartHidden() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.startHidden
+}
+
+func (m *Manager) SetUserVisible(visible bool) {
+	m.mu.Lock()
+	m.userVisible = visible
+	m.mu.Unlock()
+}
+
+func (m *Manager) UserVisible() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.userVisible
+}
+
 func BuildLaunchArgs(profileDir string, port int) []string {
-	return []string{
+	return BuildLaunchArgsWithOptions(profileDir, port, false)
+}
+
+func BuildLaunchArgsWithOptions(profileDir string, port int, startHidden bool) []string {
+	args := []string{
 		"--app=" + GeminiAppURL,
+		"--window-size=1280,860",
 		"--user-data-dir=" + profileDir,
 		"--remote-debugging-port=" + strconv.Itoa(port),
 		"--remote-debugging-address=127.0.0.1",
@@ -316,6 +432,11 @@ func BuildLaunchArgs(profileDir string, port int) []string {
 		"--disable-backgrounding-occluded-windows",
 		"--disable-renderer-backgrounding",
 	}
+	if startHidden {
+		// Launch off-screen so the window never flashes on screen before Win32 swHide takes effect.
+		args = append(args, "--window-position=-32000,-32000")
+	}
+	return args
 }
 
 func AllocateFreePort() (int, error) {
