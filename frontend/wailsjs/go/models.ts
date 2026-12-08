@@ -118,6 +118,9 @@ export namespace chat {
 	    title: string;
 	    model?: string;
 	    geminiUrl?: string;
+	    profileId?: string;
+	    accountEmail?: string;
+	    geminiThreads?: Record<string, string>;
 	    // Go type: time
 	    createdAt: any;
 	    // Go type: time
@@ -138,6 +141,9 @@ export namespace chat {
 	        this.title = source["title"];
 	        this.model = source["model"];
 	        this.geminiUrl = source["geminiUrl"];
+	        this.profileId = source["profileId"];
+	        this.accountEmail = source["accountEmail"];
+	        this.geminiThreads = source["geminiThreads"];
 	        this.createdAt = this.convertValues(source["createdAt"], null);
 	        this.updatedAt = this.convertValues(source["updatedAt"], null);
 	        this.archived = source["archived"];
@@ -185,6 +191,9 @@ export namespace chat {
 	    provider: string;
 	    title: string;
 	    model?: string;
+	    profileId?: string;
+	    accountEmail?: string;
+	    accountKeys?: string[];
 	    // Go type: time
 	    updatedAt: any;
 	    archived: boolean;
@@ -200,6 +209,9 @@ export namespace chat {
 	        this.provider = source["provider"];
 	        this.title = source["title"];
 	        this.model = source["model"];
+	        this.profileId = source["profileId"];
+	        this.accountEmail = source["accountEmail"];
+	        this.accountKeys = source["accountKeys"];
 	        this.updatedAt = this.convertValues(source["updatedAt"], null);
 	        this.archived = source["archived"];
 	    }
@@ -403,6 +415,8 @@ export namespace host {
 	    name: string;
 	    description?: string;
 	    selected: boolean;
+	    disabled?: boolean;
+	    disabledReason?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ModelOption(source);
@@ -413,6 +427,8 @@ export namespace host {
 	        this.name = source["name"];
 	        this.description = source["description"];
 	        this.selected = source["selected"];
+	        this.disabled = source["disabled"];
+	        this.disabledReason = source["disabledReason"];
 	    }
 	}
 	export class QuotaInfo {
@@ -421,6 +437,15 @@ export namespace host {
 	    notice?: string;
 	    resetAt?: string;
 	    checkedAt?: string;
+	    currentPercent: number;
+	    hasCurrent?: boolean;
+	    currentResetAt?: string;
+	    weeklyPercent: number;
+	    hasWeekly?: boolean;
+	    weeklyResetAt?: string;
+	    extraUsage?: string;
+	    updatedText?: string;
+	    source?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new QuotaInfo(source);
@@ -433,6 +458,15 @@ export namespace host {
 	        this.notice = source["notice"];
 	        this.resetAt = source["resetAt"];
 	        this.checkedAt = source["checkedAt"];
+	        this.currentPercent = source["currentPercent"];
+	        this.hasCurrent = source["hasCurrent"];
+	        this.currentResetAt = source["currentResetAt"];
+	        this.weeklyPercent = source["weeklyPercent"];
+	        this.hasWeekly = source["hasWeekly"];
+	        this.weeklyResetAt = source["weeklyResetAt"];
+	        this.extraUsage = source["extraUsage"];
+	        this.updatedText = source["updatedText"];
+	        this.source = source["source"];
 	    }
 	}
 	export class WebToolOption {
@@ -463,6 +497,8 @@ export namespace host {
 	    accountEmail?: string;
 	    currentModel?: string;
 	    models?: ModelOption[];
+	    currentThinkingLevel?: string;
+	    thinkingLevels?: ModelOption[];
 	    quota: QuotaInfo;
 	    webTools?: WebToolOption[];
 	    attachments?: string[];
@@ -486,6 +522,8 @@ export namespace host {
 	        this.accountEmail = source["accountEmail"];
 	        this.currentModel = source["currentModel"];
 	        this.models = this.convertValues(source["models"], ModelOption);
+	        this.currentThinkingLevel = source["currentThinkingLevel"];
+	        this.thinkingLevels = this.convertValues(source["thinkingLevels"], ModelOption);
 	        this.quota = this.convertValues(source["quota"], QuotaInfo);
 	        this.webTools = this.convertValues(source["webTools"], WebToolOption);
 	        this.attachments = source["attachments"];

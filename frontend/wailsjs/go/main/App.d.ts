@@ -37,6 +37,8 @@ export function GetSnapshot():Promise<main.Snapshot>;
 
 export function HideGeminiWindow():Promise<void>;
 
+export function ImportCodeFromGitHub(arg1:string):Promise<Array<string>>;
+
 export function LaunchGeminiHost():Promise<host.Status>;
 
 export function ListConversations(arg1:string):Promise<chat.List>;
@@ -81,10 +83,16 @@ export function StopGeneration(arg1:string):Promise<void>;
 
 export function SwitchGeminiModel(arg1:string):Promise<host.Status>;
 
+export function SwitchGeminiThinkingLevel(arg1:string):Promise<host.Status>;
+
 export function SwitchProfile(arg1:string):Promise<host.Status>;
+
+export function SyncGeminiConversation(arg1:string):Promise<void>;
 
 export function TidyConversations(arg1:string):Promise<number>;
 
 export function ToggleGeminiWebTool(arg1:string):Promise<host.Status>;
+
+export function UploadPastedFiles(arg1:Array<string>,arg2:Array<string>):Promise<Array<string>>;
 
 export function UploadProjectFiles(arg1:string,arg2:Array<string>):Promise<Array<string>>;

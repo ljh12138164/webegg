@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -117,6 +119,7 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	a.hostMgr = hostMgr
+	hostMgr.SetStartHidden(store.AutoHideHost())
 	otherInstancesRunning := hostMgr.HasOtherLiveInstances()
 	_ = hostMgr.RegisterInstance("")
 
@@ -280,9 +283,6 @@ func (a *App) CreateConversation(projectID string) (chat.Conversation, error) {
 	if err != nil {
 		return chat.Conversation{}, err
 	}
-	if err := a.chatBridge.Initialize(conversation.ID); err != nil {
-		return chat.Conversation{}, err
-	}
 	return conversation, nil
 }
 
@@ -306,9 +306,6 @@ func (a *App) RestoreConversation(id string) (chat.Conversation, error) {
 	}
 	restored, err := a.chatStore.Restore(id)
 	if err != nil {
-		return chat.Conversation{}, err
-	}
-	if err := a.chatBridge.Initialize(restored.ID); err != nil {
 		return chat.Conversation{}, err
 	}
 	return restored, nil
@@ -428,7 +425,11 @@ func (a *App) FocusGeminiWindow() error {
 	if a.hostMgr == nil {
 		return errors.New("宿主管理器未就绪")
 	}
-	return a.hostMgr.FocusWindow()
+	if err := a.hostMgr.FocusWindow(); err != nil {
+		return err
+	}
+	a.hostMgr.SetUserVisible(true)
+	return nil
 }
 
 func (a *App) HideGeminiWindow() error {
@@ -445,8 +446,14 @@ func (a *App) SetAutoHideHost(enabled bool) error {
 	if err := a.store.SetAutoHideHost(enabled); err != nil {
 		return err
 	}
-	if enabled && a.hostMgr != nil && a.hostMgr.Status().State == host.StateReady {
-		_ = a.hostMgr.HideWindow()
+	if a.hostMgr != nil {
+		a.hostMgr.SetStartHidden(enabled)
+		if enabled {
+			a.hostMgr.SetUserVisible(false)
+			if a.hostMgr.Status().State == host.StateReady {
+				_ = a.hostMgr.HideWindow()
+			}
+		}
 	}
 	return nil
 }
@@ -471,13 +478,24 @@ func (a *App) RefreshHostMetadata() (host.Status, error) {
 
 func (a *App) SwitchGeminiModel(modelName string) (host.Status, error) {
 	if a.hostCtrl == nil {
-		return host.Status{State: host.StateStopped, Models: []host.ModelOption{}}, errors.New("宿主控制器未就绪")
+		return host.Status{State: host.StateStopped, Models: []host.ModelOption{}, ThinkingLevels: []host.ModelOption{}}, errors.New("宿主控制器未就绪")
 	}
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return a.hostCtrl.SwitchModel(ctx, modelName)
+}
+
+func (a *App) SwitchGeminiThinkingLevel(level string) (host.Status, error) {
+	if a.hostCtrl == nil {
+		return host.Status{State: host.StateStopped, Models: []host.ModelOption{}, ThinkingLevels: []host.ModelOption{}}, errors.New("宿主控制器未就绪")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.hostCtrl.SwitchThinkingLevel(ctx, level)
 }
 
 func (a *App) StopGeneration(conversationID string) error {
@@ -587,7 +605,64 @@ func (a *App) PickAndUploadFiles() ([]string, error) {
 	if len(files) == 0 {
 		return []string{}, nil
 	}
-	return a.hostCtrl.UploadFiles(a.opContext(), files, false)
+	return a.hostCtrl.UploadFiles(a.opContext(), files, false, "")
+}
+
+func (a *App) UploadPastedFiles(names, base64Contents []string) ([]string, error) {
+	if a.hostCtrl == nil {
+		return nil, errors.New("宿主控制器未就绪")
+	}
+	if len(names) == 0 || len(names) != len(base64Contents) {
+		return nil, errors.New("粘贴的文件数据无效")
+	}
+	tempDir, err := os.MkdirTemp("", "webegg-paste-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr {
+			_ = os.RemoveAll(tempDir)
+		}
+	}()
+
+	const maxPastedFileSize = 25 << 20
+	paths := make([]string, 0, len(names))
+	nameReplacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+	for i, rawName := range names {
+		encoded := strings.TrimSpace(base64Contents[i])
+		if strings.HasPrefix(encoded, "data:") {
+			if _, after, ok := strings.Cut(encoded, ","); ok {
+				encoded = after
+			}
+		}
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, errors.New("无法解析粘贴的文件内容")
+		}
+		if len(data) == 0 {
+			return nil, errors.New("粘贴的文件内容为空")
+		}
+		if len(data) > maxPastedFileSize {
+			return nil, errors.New("单个粘贴文件不能超过 25MB")
+		}
+		cleanName := filepath.Base(strings.TrimSpace(rawName))
+		if cleanName == "" || cleanName == "." || cleanName == ".." {
+			cleanName = "pasted-file"
+		}
+		cleanName = nameReplacer.Replace(cleanName)
+		fileDir := filepath.Join(tempDir, fmt.Sprint(i))
+		if err := os.Mkdir(fileDir, 0o700); err != nil {
+			return nil, err
+		}
+		target := filepath.Join(fileDir, cleanName)
+		if err := os.WriteFile(target, data, 0o600); err != nil {
+			return nil, err
+		}
+		paths = append(paths, target)
+	}
+	cleanupOnErr = false
+	return a.hostCtrl.UploadFiles(a.opContext(), paths, false, tempDir)
 }
 
 func (a *App) PickAndImportCodeFolder() ([]string, error) {
@@ -604,6 +679,13 @@ func (a *App) PickAndImportCodeFolder() ([]string, error) {
 		return []string{}, nil
 	}
 	return a.hostCtrl.ImportCodeFolder(a.opContext(), dir)
+}
+
+func (a *App) ImportCodeFromGitHub(repoURL string) ([]string, error) {
+	if a.hostCtrl == nil {
+		return nil, errors.New("宿主控制器未就绪")
+	}
+	return a.hostCtrl.ImportCodeFromGitHub(a.opContext(), repoURL)
 }
 
 func (a *App) UploadProjectFiles(projectID string, relPaths []string) ([]string, error) {
@@ -638,7 +720,7 @@ func (a *App) UploadProjectFiles(projectID string, relPaths []string) ([]string,
 	if len(resolved) == 0 {
 		return nil, errors.New("未找到可上传的项目文件")
 	}
-	return a.hostCtrl.UploadFiles(a.opContext(), resolved, false)
+	return a.hostCtrl.UploadFiles(a.opContext(), resolved, false, "")
 }
 
 func (a *App) ListProjectFiles(projectID, query string) ([]string, error) {
@@ -696,23 +778,28 @@ func (a *App) ToggleGeminiWebTool(name string) (host.Status, error) {
 	return a.hostCtrl.ToggleWebTool(a.opContext(), name)
 }
 
+func (a *App) SyncGeminiConversation(conversationID string) error {
+	if a.hostCtrl == nil || conversationID == "" {
+		return nil
+	}
+	return a.hostCtrl.SyncConversation(a.opContext(), conversationID)
+}
+
 func (a *App) QueryQuota() (QuotaReport, error) {
 	report := QuotaReport{
 		Models: []chat.ModelUsage{},
 	}
+	st := a.GetHostStatus()
 	if a.hostCtrl != nil {
-		quota, err := a.hostCtrl.QueryQuota(a.opContext())
+		var err error
+		st, err = a.hostCtrl.QueryQuota(a.opContext())
 		if err != nil {
 			return report, err
 		}
-		report.Quota = quota
 	}
-	st := a.GetHostStatus()
 	report.AccountEmail = st.AccountEmail
 	report.CurrentModel = st.CurrentModel
-	if report.Quota.Status == "" {
-		report.Quota = st.Quota
-	}
+	report.Quota = st.Quota
 	if a.chatStore != nil {
 		usage := a.chatStore.Usage(7)
 		report.Models = usage.Models

@@ -66,6 +66,10 @@ export function HideGeminiWindow() {
   return window['go']['main']['App']['HideGeminiWindow']();
 }
 
+export function ImportCodeFromGitHub(arg1) {
+  return window['go']['main']['App']['ImportCodeFromGitHub'](arg1);
+}
+
 export function LaunchGeminiHost() {
   return window['go']['main']['App']['LaunchGeminiHost']();
 }
@@ -154,8 +158,16 @@ export function SwitchGeminiModel(arg1) {
   return window['go']['main']['App']['SwitchGeminiModel'](arg1);
 }
 
+export function SwitchGeminiThinkingLevel(arg1) {
+  return window['go']['main']['App']['SwitchGeminiThinkingLevel'](arg1);
+}
+
 export function SwitchProfile(arg1) {
   return window['go']['main']['App']['SwitchProfile'](arg1);
+}
+
+export function SyncGeminiConversation(arg1) {
+  return window['go']['main']['App']['SyncGeminiConversation'](arg1);
 }
 
 export function TidyConversations(arg1) {
@@ -164,6 +176,10 @@ export function TidyConversations(arg1) {
 
 export function ToggleGeminiWebTool(arg1) {
   return window['go']['main']['App']['ToggleGeminiWebTool'](arg1);
+}
+
+export function UploadPastedFiles(arg1, arg2) {
+  return window['go']['main']['App']['UploadPastedFiles'](arg1, arg2);
 }
 
 export function UploadProjectFiles(arg1, arg2) {
