@@ -323,9 +323,18 @@ func (m *Manager) SetMetadata(accountEmail, currentModel string, models []ModelO
 	}
 	if currentModel != "" {
 		lower := strings.ToLower(strings.TrimSpace(currentModel))
+		baseLower := lower
+		for _, suffix := range []string{" 自动", " 低", " 中", " 高", " auto", " low", " medium", " high"} {
+			if strings.HasSuffix(baseLower, suffix) {
+				baseLower = strings.TrimSpace(strings.TrimSuffix(baseLower, suffix))
+				break
+			}
+		}
 		for _, opt := range m.status.Models {
 			optLower := strings.ToLower(opt.Name)
-			if optLower == lower || strings.Contains(optLower, lower) || (opt.Description != "" && strings.EqualFold(opt.Description, currentModel)) {
+			if optLower == lower || optLower == baseLower ||
+				strings.Contains(optLower, baseLower) ||
+				(opt.Description != "" && strings.EqualFold(opt.Description, currentModel)) {
 				currentModel = opt.Name
 				break
 			}

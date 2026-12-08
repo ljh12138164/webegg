@@ -292,7 +292,7 @@ func TestQuotaUsagePagePreservedAndModelNormalized(t *testing.T) {
 		t.Fatalf("expected usage_page quota preserved over passive dom update, got %#v", q)
 	}
 
-	mgr.SetMetadata("u@example.com", "Neon", []ModelOption{
+	mgr.SetMetadata("u@example.com", "Neon 高", []ModelOption{
 		{Name: "4 Hydrogen", Description: "日常帮助"},
 		{Name: "4 Neon", Description: "更深入的分析", Selected: true},
 	})

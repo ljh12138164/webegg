@@ -1038,8 +1038,8 @@
     const name = primaryText.replace(/\s+(new|新)$/i, '').trim();
     if (!name) return null;
     const description = subText && subText !== name ? subText : '';
-    const selected = hasSelectedState(item) ||
-      (hintValue && normalizeModelLabel(hintValue).toLowerCase() === name.toLowerCase());
+    const selected = Boolean(hasSelectedState(item) ||
+      (hintValue && normalizeModelLabel(hintValue).toLowerCase() === name.toLowerCase()));
     return { name, description, selected, element: item };
   }
 
@@ -1286,16 +1286,30 @@
     const existingOpen = findNewPaneOrNodes();
     if (existingOpen) return existingOpen;
 
-    try { trigger.click(); } catch { dispatchClickSequence(trigger); }
-    let opened = await waitFor(findNewPaneOrNodes, 1200, 60);
-    if (opened) return opened;
+    // Gemini's <gem-popover> tears down and remounts <gem-menu> across model switches, so the first
+    // click may only clear a stale aria-expanded="true" (aria-controls=null) before a fresh click opens it.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { trigger.click(); } catch { dispatchClickSequence(trigger); }
+      const opened = await waitFor(findNewPaneOrNodes, attempt === 0 ? 700 : 850, 45);
+      if (opened) return opened;
+      const exp = trigger.getAttribute('aria-expanded');
+      if (exp === 'true' && !trigger.getAttribute('aria-controls')) {
+        await new Promise((r) => setTimeout(r, 40));
+        continue;
+      }
+      if (exp === 'false') {
+        await new Promise((r) => setTimeout(r, 40));
+        continue;
+      }
+      break;
+    }
 
     // Never click inner spans when the button carries Gemini's periodicTableTrigger directive.
     if (!trigger.hasAttribute('periodictabletrigger') && !trigger.hasAttribute('gemmenutrigger')) {
       const inner = trigger.querySelector('.mdc-button__label, [aria-haspopup], span, div');
       if (inner && inner !== trigger) {
         try { inner.click(); } catch { dispatchClickSequence(inner); }
-        opened = await waitFor(findNewPaneOrNodes, 900, 60);
+        const opened = await waitFor(findNewPaneOrNodes, 900, 60);
         if (opened) return opened;
       }
     }
@@ -1324,22 +1338,54 @@
   }
 
   async function closeModelMenu(picker) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const stillOpen = queryOpenOverlayMenuNodes(document, picker).length > 0 ||
-        (picker && picker.getAttribute('aria-expanded') === 'true');
-      if (!stillOpen) break;
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 90));
+    const isMenuStillOpen = () => {
+      if (queryOpenOverlayMenuNodes(document, picker).length > 0) return true;
+      return Boolean(picker && picker.getAttribute('aria-expanded') === 'true');
+    };
+    const dispatchEscapeEverywhere = () => {
+      const targets = [];
+      if (document.activeElement) targets.push(document.activeElement);
+      for (const el of document.querySelectorAll('gem-menu, .cdk-overlay-container .cdk-overlay-pane')) {
+        targets.push(el);
+      }
+      targets.push(document.body, document);
+      for (const t of targets) {
+        if (!t || typeof t.dispatchEvent !== 'function') continue;
+        try {
+          t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+        } catch {}
+      }
+    };
+
+    if (!isMenuStillOpen()) return;
+    dispatchEscapeEverywhere();
+    let closed = await waitFor(() => !isMenuStillOpen(), 300, 40);
+    if (closed) return;
+
+    const backdrop = document.querySelector('.cdk-overlay-backdrop');
+    if (backdrop && typeof backdrop.click === 'function') {
+      backdrop.click();
+      closed = await waitFor(() => !isMenuStillOpen(), 300, 40);
+      if (closed) return;
     }
-    if (queryOpenOverlayMenuNodes(document, picker).length > 0) {
-      const backdrop = document.querySelector('.cdk-overlay-backdrop');
-      if (backdrop && typeof backdrop.click === 'function') {
-        backdrop.click();
-        await new Promise((resolve) => setTimeout(resolve, 80));
+
+    if (picker && isMenuStillOpen()) {
+      try { picker.click(); } catch {}
+      closed = await waitFor(() => !isMenuStillOpen(), 700, 40);
+      if (closed) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return;
       }
     }
-    if ((queryOpenOverlayMenuNodes(document, picker).length > 0 || (picker && picker.getAttribute('aria-expanded') === 'true')) && picker) {
-      try { picker.click(); } catch {}
+
+    // Final outside-click fallback for overlay menus without backdrop (hasBackdrop: false).
+    if (isMenuStillOpen() && document.body) {
+      try {
+        document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+        document.body.click();
+      } catch {}
+      await waitFor(() => !isMenuStillOpen(), 500, 40);
     }
   }
 
@@ -1386,6 +1432,20 @@
   let composingInput = null;
   let lastStateKey = '';
   let cachedCurrentThinkingLevel = '';
+  let cachedWebTools = [];
+
+  function collectPlusMenuCheckboxTools(nodes) {
+    const list = [];
+    const seen = new Set();
+    for (const el of nodes || []) {
+      if (el.getAttribute('role') !== 'menuitemcheckbox') continue;
+      const name = readOverlayLines(el)[0] || readElementLabelText(el);
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      list.push({ name, active: el.getAttribute('aria-checked') === 'true', element: el });
+    }
+    return list;
+  }
 
   const QUOTA_WARNING_RE = /\b\d+\s+(?:prompts?|messages?|requests?)\s+(?:remaining|left)\b|还可以发送\s*\d+|剩余\s*\d+\s*(?:条|次)|(?:接近|即将达到).{0,20}(?:上限|限额)/i;
   const QUOTA_HARD_LIMIT_RE = /(?:已达到|已达|已超过|超出).{0,30}(?:上限|限额|配额)|(?:额度|配额|限额).{0,12}(?:用尽|耗尽|已满|已用完)|\b(?:reached|exceeded)\s+(?:(?:your|the|a|usage|message|prompt|rate|daily|hourly|current)\s+)*limit\b|\b(?:limit|quota)\s+(?:has\s+been\s+)?(?:exceeded|reached|exhausted)\b|\btoo\s+many\s+requests\b/i;
@@ -1666,6 +1726,16 @@
     return dialog;
   }
 
+  function splitPickerModelAndThinking(rawLabel) {
+    const label = normalizeModelLabel(rawLabel);
+    if (!label || GENERIC_BRAND_RE.test(label)) return { model: '', thinking: '' };
+    const m = label.match(/^(.+?)\s+(自动|低|中|高|low|medium|high)$/i);
+    if (m && m[1] && !GENERIC_BRAND_RE.test(m[1])) {
+      return { model: m[1].trim(), thinking: m[2].trim() };
+    }
+    return { model: label, thinking: '' };
+  }
+
   function reportState(force = false) {
     let next = 'loading';
     if (location.hostname === 'accounts.google.com' || location.hostname === 'myaccount.google.com') {
@@ -1676,9 +1746,11 @@
     const account = detectAccountInfo();
     const picker = findModelPickerButton();
     const pickerLabel = picker ? readElementLabelText(picker) : '';
-    const currentModel = GENERIC_BRAND_RE.test(pickerLabel) ? '' : pickerLabel;
+    const parsedPicker = splitPickerModelAndThinking(pickerLabel);
+    const currentModel = parsedPicker.model;
+    const currentThinkingLevel = parsedPicker.thinking || cachedCurrentThinkingLevel;
     const quota = next === 'ready' ? detectQuotaAndPlan() : { plan: '', status: 'unknown', notice: '', resetAt: '' };
-    const stateKey = JSON.stringify([next, location.href, account.email, currentModel, cachedCurrentThinkingLevel, quota]);
+    const stateKey = JSON.stringify([next, location.href, account.email, currentModel, currentThinkingLevel, quota]);
     if (force || stateKey !== lastStateKey) {
       lastStateKey = stateKey;
       emit({
@@ -1687,7 +1759,7 @@
         url: location.href,
         accountEmail: account.email,
         currentModel,
-        currentThinkingLevel: cachedCurrentThinkingLevel,
+        currentThinkingLevel,
         plan: quota.plan,
         quotaStatus: quota.status,
         quotaNotice: quota.notice,
@@ -1785,15 +1857,17 @@
       const account = detectAccountInfo();
       const picker = findModelPickerButton();
       const pickerLabel = picker ? readElementLabelText(picker) : '';
-      const currentModel = GENERIC_BRAND_RE.test(pickerLabel) ? '' : pickerLabel;
+      const parsedPicker = splitPickerModelAndThinking(pickerLabel);
+      const currentModel = parsedPicker.model;
       const quota = detectQuotaAndPlan();
       const attachments = listAttachmentsFromDOM();
-      const webTools = findWebToolButtons().map((t) => ({ name: t.name, active: t.active }));
+      const inlineTools = findWebToolButtons().map((t) => ({ name: t.name, active: t.active }));
+      const webTools = inlineTools.length > 0 ? inlineTools : cachedWebTools;
       return {
         url: location.href,
         accountEmail: account.email,
         currentModel,
-        currentThinkingLevel: cachedCurrentThinkingLevel,
+        currentThinkingLevel: parsedPicker.thinking || cachedCurrentThinkingLevel,
         ready: location.hostname === 'gemini.google.com' && Boolean(findInput()),
         plan: quota.plan,
         quotaStatus: quota.status,
@@ -1914,61 +1988,27 @@
     },
 
     async listWebTools() {
-      const collectCheckboxTools = (nodes) => {
-        const list = [];
-        const seen = new Set();
-        for (const el of nodes) {
-          if (el.getAttribute('role') !== 'menuitemcheckbox') continue;
-          const name = readOverlayLines(el)[0] || readElementLabelText(el);
-          if (!name || seen.has(name)) continue;
-          seen.add(name);
-          list.push({ name, active: el.getAttribute('aria-checked') === 'true', element: el });
-        }
-        return list;
-      };
       const opened = await openPlusMenu(document);
       if (!opened) {
-        return {
-          ok: true,
-          tools: findWebToolButtons().map((t) => ({ name: t.name, active: t.active })),
-        };
+        const inline = findWebToolButtons().map((t) => ({ name: t.name, active: t.active }));
+        if (inline.length > 0) cachedWebTools = inline;
+        return { ok: true, tools: inline.length > 0 ? inline : cachedWebTools };
       }
       const subItems = await expandMoreSubmenu(/更多工具|more tools/i, null, document);
-      const combined = collectCheckboxTools([...opened.items, ...(subItems || [])]);
+      const combined = collectPlusMenuCheckboxTools([...opened.items, ...(subItems || [])]);
       await closeModelMenu(opened.trigger);
-      return {
-        ok: true,
-        tools: combined.map((t) => ({ name: t.name, active: t.active })),
-      };
+      const result = combined.map((t) => ({ name: t.name, active: t.active }));
+      if (result.length > 0) cachedWebTools = result;
+      return { ok: true, tools: result };
     },
 
     async toggleWebTool(targetName) {
       const wanted = String(targetName || '').trim().toLowerCase();
-      const collectCheckboxTools = (nodes) => {
-        const list = [];
-        const seen = new Set();
-        for (const el of nodes) {
-          if (el.getAttribute('role') !== 'menuitemcheckbox') continue;
-          const name = readOverlayLines(el)[0] || readElementLabelText(el);
-          if (!name || seen.has(name)) continue;
-          seen.add(name);
-          list.push({ name, active: el.getAttribute('aria-checked') === 'true', element: el });
-        }
-        return list;
-      };
       const opened = await openPlusMenu(document);
       if (opened) {
-        let allItems = [...opened.items];
-        let tools = collectCheckboxTools(allItems);
-        let match = tools.find((t) => t.name.toLowerCase() === wanted || t.name.toLowerCase().includes(wanted));
-        if (!match) {
-          const subItems = await expandMoreSubmenu(/更多工具|more tools/i, null, document);
-          if (subItems && subItems.length) {
-            allItems = [...allItems, ...subItems];
-            tools = collectCheckboxTools(allItems);
-            match = tools.find((t) => t.name.toLowerCase() === wanted || t.name.toLowerCase().includes(wanted));
-          }
-        }
+        const subItems = await expandMoreSubmenu(/更多工具|more tools/i, null, document);
+        const tools = collectPlusMenuCheckboxTools([...opened.items, ...(subItems || [])]);
+        const match = tools.find((t) => t.name.toLowerCase() === wanted || t.name.toLowerCase().includes(wanted));
         if (match) {
           const expectedActive = !match.active;
           try { match.element.click(); } catch { dispatchClickSequence(match.element); }
@@ -1977,6 +2017,7 @@
             name: t.name,
             active: t.name === match.name ? expectedActive : t.active,
           }));
+          if (updated.length > 0) cachedWebTools = updated;
           await closeModelMenu(opened.trigger);
           return { ok: true, tools: updated };
         }
