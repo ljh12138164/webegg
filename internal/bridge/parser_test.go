@@ -89,6 +89,9 @@ func TestCompletionMarkerAndContinuationRules(t *testing.T) {
 	if NeedsContinuation("[WebEgg:DONE] 文件内容如下", 1, "读取 README.md") {
 		t.Fatal("simple read task with 1 tool call and [WebEgg:DONE] should complete")
 	}
+	if !NeedsContinuationForScope("[WebEgg:DONE]\n本轮工具调用次数已达到单轮上限，尚未修改任何代码。下一轮需读取 1001-2052 行。", 1, "实现本地 Skill 索引", true) {
+		t.Fatal("premature fake tool-limit stop must trigger auto-continue even with [WebEgg:DONE]")
+	}
 
 	stripped := StripToolBlocks("先看看\n```webegg\n{\"tool\":\"webegg_project_list\",\"arguments\":{}}\n```\n")
 	if stripped != "先看看" {
@@ -144,6 +147,7 @@ func TestIsQuotaLimitedDetection(t *testing.T) {
 		"Something went wrong. Try again later.",
 		"请稍后再试。",
 		"[WebEgg:DONE]\n已修复应用显示的 Rate limit exceeded 提示。",
+		"本轮工具调用次数已达到单轮上限，尚未修改任何代码。",
 	} {
 		if IsQuotaLimited(msg) {
 			t.Fatalf("false quota limit for %q", msg)

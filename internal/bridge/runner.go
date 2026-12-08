@@ -1593,7 +1593,9 @@ func (hc *HostController) executeCommand(parentCtx context.Context, session *cdp
 			prevNormReply = normCur
 			autoContinues++
 			reason := "任务尚未达到完成标准"
-			if completed && boundProject == nil && reDepthTask.MatchString(cmd.Prompt) && toolIndex < 2 {
+			if isPrematureToolStop(res.text) {
+				reason = "WebEgg 当前没有“单轮工具调用次数上限”，请勿误判停工，刚才并未达到任何调用限制"
+			} else if completed && boundProject == nil && reDepthTask.MatchString(cmd.Prompt) && toolIndex < 2 {
 				reason = "复杂任务只完成了一次工具调用"
 			}
 			outbound = fmt.Sprintf("【WebEgg 自动续行】\n%s。请继续检查相关文件、执行必要操作并验证结果；不要总结，不要输出 [WebEgg:DONE]，直接继续下一个 webegg 工具调用。自动续行 %d/%d。", reason, autoContinues, maxAutoContinues)

@@ -267,8 +267,16 @@ func NeedsContinuation(text string, toolCount int, taskText string) bool {
 	return NeedsContinuationForScope(text, toolCount, taskText, false)
 }
 
+func isPrematureToolStop(text string) bool {
+	cleaned := reFencedGeneric.ReplaceAllString(StripToolBlocks(text), "")
+	return reFakeToolLimit.MatchString(cleaned) || rePrematureStop.MatchString(cleaned)
+}
+
 func NeedsContinuationForScope(text string, toolCount int, taskText string, scopedProject bool) bool {
 	completed := HasCompletionMarker(text)
+	if isPrematureToolStop(text) {
+		return true
+	}
 	requiresDepth := reDepthTask.MatchString(taskText)
 	minTools := 2
 	if scopedProject {
@@ -278,7 +286,11 @@ func NeedsContinuationForScope(text string, toolCount int, taskText string, scop
 	return !completed || tooShallow
 }
 
-var reQuotaLimit = regexp.MustCompile(`(?i)(?:已达到|已达|已超过|超出).{0,30}(?:上限|限额|配额)|(?:额度|配额|限额).{0,12}(?:用尽|耗尽|已满|已用完)|\b(?:reached|exceeded)\s+(?:(?:your|the|a|usage|message|prompt|rate|daily|hourly|current)\s+)*limit\b|\b(?:limit|quota)\s+(?:has\s+been\s+)?(?:exceeded|reached|exhausted)\b|\btoo\s+many\s+requests\b`)
+var (
+	reQuotaLimit    = regexp.MustCompile(`(?i)(?:已达到|已达|已超过|超出).{0,30}(?:上限|限额|配额)|(?:额度|配额|限额).{0,12}(?:用尽|耗尽|已满|已用完)|\b(?:reached|exceeded)\s+(?:(?:your|the|a|usage|message|prompt|rate|daily|hourly|current)\s+)*limit\b|\b(?:limit|quota)\s+(?:has\s+been\s+)?(?:exceeded|reached|exhausted)\b|\btoo\s+many\s+requests\b`)
+	reFakeToolLimit = regexp.MustCompile(`(?i)(?:工具调用|调用次数).{0,20}(?:已达|达到|单轮).{0,15}上限|已达(?:到)?单轮上限|tool\s*call\s*limit`)
+	rePrematureStop = regexp.MustCompile(`(?i)(?:尚未修改任何代码|还未修改任何代码|下一轮需读取|下一轮(?:可)?继续完成|下轮继续|下一轮再(?:继续|完成))`)
+)
 
 func IsQuotaLimited(text string) bool {
 	if HasCompletionMarker(text) {
@@ -288,5 +300,8 @@ func IsQuotaLimited(text string) bool {
 		return false
 	}
 	cleaned := reFencedGeneric.ReplaceAllString(StripToolBlocks(text), "")
+	if reFakeToolLimit.MatchString(cleaned) {
+		return false
+	}
 	return reQuotaLimit.MatchString(cleaned)
 }
