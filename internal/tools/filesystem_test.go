@@ -10,11 +10,29 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"webegg-next/internal/approval"
 	"webegg-next/internal/config"
 )
+
+func TestFileReadCapsLongFirstLine(t *testing.T) {
+	service, projectID, root := newTestService(t, config.ModeAutomatic)
+	line := "x" + strings.Repeat("界", 20_000)
+	writeTestFile(t, filepath.Join(root, "long.txt"), line)
+
+	result, err := service.fileRead(FileReadInput{ProjectID: projectID, Path: "long.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := result.(map[string]any)
+	content := read["content"].(string)
+	if len(content) > 48<<10 || !utf8.ValidString(content) || !strings.HasPrefix(line, content) ||
+		content == "" || read["truncated"] != true {
+		t.Fatalf("expected a bounded UTF-8 prefix marked truncated, got %d bytes and truncated=%v", len(content), read["truncated"])
+	}
+}
 
 func TestProjectFileLifecycleAndSearch(t *testing.T) {
 	service, projectID, root := newTestService(t, config.ModeAutomatic)
@@ -84,6 +102,52 @@ func TestProjectFileLifecycleAndSearch(t *testing.T) {
 	}
 	if _, err := service.fileRead(FileReadInput{ProjectID: projectID, Path: ".env"}); err == nil {
 		t.Fatal("sensitive file should fail")
+	}
+
+	// Verify fileRead defaults to 400 lines and supports up to 1000 lines with 48 KiB slice protection.
+	lines450 := strings.Repeat("line-item\n", 450)
+	writeTestFile(t, filepath.Join(root, "many_lines.txt"), lines450)
+	defaultRead, err := service.fileRead(FileReadInput{ProjectID: projectID, Path: "many_lines.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultMap := defaultRead.(map[string]any)
+	if defaultMap["endLine"] != 400 || defaultMap["truncated"] != true {
+		t.Fatalf("expected default fileRead to stop at 400 lines, got endLine=%v truncated=%v", defaultMap["endLine"], defaultMap["truncated"])
+	}
+	fullRead, err := service.fileRead(FileReadInput{ProjectID: projectID, Path: "many_lines.txt", LineLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullMap := fullRead.(map[string]any)
+	if fullMap["endLine"] != 450 || fullMap["truncated"] != false {
+		t.Fatalf("expected 1000-line fileRead to read all 450 lines in one call, got endLine=%v truncated=%v", fullMap["endLine"], fullMap["truncated"])
+	}
+
+	// Test CRLF-tolerant and multi-edit filePatch.
+	writeTestFile(t, filepath.Join(root, "crlf.go"), "package main\r\n\r\nfunc a() int { return 1 }\r\nfunc b() int { return 2 }\r\n")
+	crlfInfo, err := service.fileStat(ProjectInputWithPath{ProjectID: projectID, Path: "crlf.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.filePatch(FilePatchInput{
+		ProjectID:    projectID,
+		Path:         "crlf.go",
+		ExpectedHash: crlfInfo.(FileInfo).Hash,
+		Edits: []FilePatchEdit{
+			{OldText: "func a() int { return 1 }\n", NewText: "func a() int { return 10 }\n"},
+			{OldText: "func b() int { return 2 }", NewText: "func b() int { return 20 }"},
+		},
+	}); err != nil {
+		t.Fatalf("multi-edit CRLF patch failed: %v", err)
+	}
+	patchedBytes, err := os.ReadFile(filepath.Join(root, "crlf.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCRLF := "package main\r\n\r\nfunc a() int { return 10 }\r\nfunc b() int { return 20 }\r\n"
+	if string(patchedBytes) != wantCRLF {
+		t.Fatalf("expected CRLF preserved, got %q", string(patchedBytes))
 	}
 }
 

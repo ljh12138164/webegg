@@ -261,3 +261,112 @@ func TestExtrasOptionsAndAccountWindowUsage(t *testing.T) {
 		t.Fatalf("expected options cleared, got %#v", cleared.Messages[1].Options)
 	}
 }
+
+func TestAccountThreadResolutionAndCancelAll(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "chats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.Create("proj_1", "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddUserMessage(conv.ID, "账号A的问题"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantMeta(conv.ID, "Neon 高", "a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetGeminiSessionForAccount(conv.ID, "https://gemini.google.com/app/threadA", "Neon 高", "default", "a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantByCommand(conv.ID, "账号A回答", "complete", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same account resolves its thread.
+	if url, switched := store.ResolveGeminiURL(conv.ID, "default", "a@example.com"); url != "https://gemini.google.com/app/threadA" || switched {
+		t.Fatalf("expected threadA without switch, got url=%q switched=%v", url, switched)
+	}
+	// A known email's thread requires a matching identity even on the original profile.
+	if url, _ := store.ResolveGeminiURL(conv.ID, "default", ""); url != "" {
+		t.Fatalf("unidentified account resolved an email-owned thread: %q", url)
+	}
+	// Different account must NOT reuse Account A's web thread URL.
+	if url, switched := store.ResolveGeminiURL(conv.ID, "acc_2", "b@example.com"); url != "" || !switched {
+		t.Fatalf("expected empty URL and switched=true for account B, got url=%q switched=%v", url, switched)
+	}
+	// Save Account B thread, then switch back to Account A -> gets threadA with switched=true.
+	if _, err := store.AddUserMessage(conv.ID, "账号B追问"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantMeta(conv.ID, "Neon 高", "b@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetGeminiSessionForAccount(conv.ID, "https://gemini.google.com/app/threadB", "Neon 高", "acc_2", "b@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAssistantByCommand(conv.ID, "账号B回答", "complete", true); err != nil {
+		t.Fatal(err)
+	}
+	if url, switched := store.ResolveGeminiURL(conv.ID, "default", "a@example.com"); url != "https://gemini.google.com/app/threadA" || !switched {
+		t.Fatalf("expected threadA with switched=true after B answered, got url=%q switched=%v", url, switched)
+	}
+
+	// Test Summary account metadata & Usage attribution via Conversation.AccountEmail.
+	list := store.List("proj_1")
+	if len(list.Active) != 1 || list.Active[0].AccountEmail != "b@example.com" || len(list.Active[0].AccountKeys) != 2 {
+		t.Fatalf("expected summary to expose account email and sorted keys, got %#v", list.Active)
+	}
+	if url, switched := store.ResolveGeminiURL(conv.ID, "acc_3", ""); url != "" || !switched {
+		t.Fatalf("expected profile mismatch with empty email to report switched=true, got url=%q switched=%v", url, switched)
+	}
+	for _, email := range []string{"a@example.com", "b@example.com"} {
+		if usage := store.AccountWindowUsage(email); usage.TotalMessages != 2 {
+			t.Fatalf("expected one user message and one assistant message for %s, got %#v", email, usage)
+		}
+	}
+
+	// Test CancelAllActive.
+	if _, err := store.AddUserMessage(conv.ID, "未完成任务"); err != nil {
+		t.Fatal(err)
+	}
+	affected := store.CancelAllActive("已切换账号")
+	if len(affected) != 1 || affected[0] != conv.ID {
+		t.Fatalf("expected conv affected by CancelAllActive, got %#v", affected)
+	}
+}
+
+func TestPendingAssistantDoesNotReassignLegacyThread(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "chats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.Create("proj_1", "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const thread = "https://gemini.google.com/app/legacy"
+	if err := store.SetGeminiSessionForAccount(conv.ID, thread, "Neon", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i, email := range []string{"a@example.com", "b@example.com"} {
+		if _, err := store.AddUserMessage(conv.ID, email); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetAssistantMeta(conv.ID, "Neon", email); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := store.SetAssistantByCommand(conv.ID, "reply", "complete", true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if url, switched := store.ResolveGeminiURL(conv.ID, "default", "b@example.com"); url != "" || !switched {
+		t.Fatalf("pending account resolved legacy thread: url=%q switched=%v", url, switched)
+	}
+	if url, _ := store.ResolveGeminiURL(conv.ID, "default", "a@example.com"); url != thread {
+		t.Fatalf("original account lost legacy thread: %q", url)
+	}
+}

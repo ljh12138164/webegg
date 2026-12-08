@@ -49,7 +49,7 @@ type state struct {
 	TokenHash       string           `json:"tokenHash,omitempty"`
 	AutomationMode  string           `json:"automationMode,omitempty"`
 	ToolCallLimit   int              `json:"toolCallLimit,omitempty"`
-	AutoHideHost    bool             `json:"autoHideHost,omitempty"`
+	AutoHideHost    *bool            `json:"autoHideHost,omitempty"`
 	Profiles        []BrowserProfile `json:"profiles,omitempty"`
 	ActiveProfileID string           `json:"activeProfileId,omitempty"`
 }
@@ -173,14 +173,18 @@ func (s *Store) SetToolCallLimit(limit int) error {
 func (s *Store) AutoHideHost() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.AutoHideHost
+	if s.state.AutoHideHost == nil {
+		return true
+	}
+	return *s.state.AutoHideHost
 }
 
 func (s *Store) SetAutoHideHost(enabled bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	previous := s.state.AutoHideHost
-	s.state.AutoHideHost = enabled
+	value := enabled
+	s.state.AutoHideHost = &value
 	if err := s.saveLocked(); err != nil {
 		s.state.AutoHideHost = previous
 		return err

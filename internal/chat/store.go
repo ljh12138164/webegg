@@ -38,27 +38,33 @@ type Message struct {
 }
 
 type Conversation struct {
-	ID          string    `json:"id"`
-	ProjectID   string    `json:"projectId"`
-	Provider    string    `json:"provider"`
-	Title       string    `json:"title"`
-	Model       string    `json:"model,omitempty"`
-	GeminiURL   string    `json:"geminiUrl,omitempty"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
-	Archived    bool      `json:"archived,omitempty"`
-	Initialized bool      `json:"initialized"`
-	Messages    []Message `json:"messages"`
+	ID            string            `json:"id"`
+	ProjectID     string            `json:"projectId"`
+	Provider      string            `json:"provider"`
+	Title         string            `json:"title"`
+	Model         string            `json:"model,omitempty"`
+	GeminiURL     string            `json:"geminiUrl,omitempty"`
+	ProfileID     string            `json:"profileId,omitempty"`
+	AccountEmail  string            `json:"accountEmail,omitempty"`
+	GeminiThreads map[string]string `json:"geminiThreads,omitempty"`
+	CreatedAt     time.Time         `json:"createdAt"`
+	UpdatedAt     time.Time         `json:"updatedAt"`
+	Archived      bool              `json:"archived,omitempty"`
+	Initialized   bool              `json:"initialized"`
+	Messages      []Message         `json:"messages"`
 }
 
 type Summary struct {
-	ID        string    `json:"id"`
-	ProjectID string    `json:"projectId"`
-	Provider  string    `json:"provider"`
-	Title     string    `json:"title"`
-	Model     string    `json:"model,omitempty"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	Archived  bool      `json:"archived"`
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"projectId"`
+	Provider     string    `json:"provider"`
+	Title        string    `json:"title"`
+	Model        string    `json:"model,omitempty"`
+	ProfileID    string    `json:"profileId,omitempty"`
+	AccountEmail string    `json:"accountEmail,omitempty"`
+	AccountKeys  []string  `json:"accountKeys,omitempty"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+	Archived     bool      `json:"archived"`
 }
 
 type List struct {
@@ -98,7 +104,26 @@ func (s *Store) List(projectID string) List {
 		if conversation.ProjectID != projectID {
 			continue
 		}
-		summary := Summary{ID: conversation.ID, ProjectID: conversation.ProjectID, Provider: conversation.Provider, Title: conversation.Title, Model: conversation.Model, UpdatedAt: conversation.UpdatedAt, Archived: conversation.Archived}
+		var accountKeys []string
+		if len(conversation.GeminiThreads) > 0 {
+			accountKeys = make([]string, 0, len(conversation.GeminiThreads))
+			for key := range conversation.GeminiThreads {
+				accountKeys = append(accountKeys, key)
+			}
+			sort.Strings(accountKeys)
+		}
+		summary := Summary{
+			ID:           conversation.ID,
+			ProjectID:    conversation.ProjectID,
+			Provider:     conversation.Provider,
+			Title:        conversation.Title,
+			Model:        conversation.Model,
+			ProfileID:    conversation.ProfileID,
+			AccountEmail: conversation.AccountEmail,
+			AccountKeys:  accountKeys,
+			UpdatedAt:    conversation.UpdatedAt,
+			Archived:     conversation.Archived,
+		}
 		if conversation.Archived {
 			result.Archived = append(result.Archived, summary)
 		} else {
@@ -163,6 +188,9 @@ func (s *Store) Restore(id string) (Conversation, error) {
 	restored.Archived = false
 	restored.Initialized = false
 	restored.GeminiURL = ""
+	restored.ProfileID = ""
+	restored.AccountEmail = ""
+	restored.GeminiThreads = nil
 	s.Conversations = append(s.Conversations, restored)
 	return restored, s.saveLocked()
 }
@@ -211,6 +239,9 @@ func (s *Store) Fork(id, upToMessageID string) (Conversation, error) {
 	forked.Archived = false
 	forked.Initialized = false
 	forked.GeminiURL = ""
+	forked.ProfileID = ""
+	forked.AccountEmail = ""
+	forked.GeminiThreads = nil
 	if cut < len(forked.Messages) {
 		forked.Messages = forked.Messages[:cut]
 	}
@@ -221,26 +252,124 @@ func (s *Store) Fork(id, upToMessageID string) (Conversation, error) {
 	return cloneConversation(forked), nil
 }
 
+func AccountThreadKey(profileID, accountEmail string) string {
+	email := strings.ToLower(strings.TrimSpace(accountEmail))
+	if email != "" {
+		return "email:" + email
+	}
+	profile := strings.TrimSpace(profileID)
+	if profile == "" {
+		profile = "default"
+	}
+	return "profile:" + profile
+}
+
 func (s *Store) SetGeminiSession(conversationID, geminiURL, model string) error {
+	return s.SetGeminiSessionForAccount(conversationID, geminiURL, model, "", "")
+}
+
+func (s *Store) SetGeminiSessionForAccount(conversationID, geminiURL, model, profileID, accountEmail string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, index, ok := s.getLocked(conversationID)
 	if !ok {
 		return ErrConversationNotFound
 	}
+	conv := &s.Conversations[index]
 	changed := false
-	if geminiURL != "" && s.Conversations[index].GeminiURL != geminiURL {
-		s.Conversations[index].GeminiURL = geminiURL
+	if geminiURL != "" && conv.GeminiURL != geminiURL {
+		conv.GeminiURL = geminiURL
 		changed = true
 	}
-	if model != "" && s.Conversations[index].Model != model {
-		s.Conversations[index].Model = model
+	if model != "" && conv.Model != model {
+		conv.Model = model
 		changed = true
+	}
+	profileID = strings.TrimSpace(profileID)
+	accountEmail = strings.TrimSpace(accountEmail)
+	if geminiURL != "" && profileID != "" && conv.ProfileID != profileID {
+		conv.ProfileID = profileID
+		changed = true
+	}
+	if geminiURL != "" && (profileID != "" || accountEmail != "") && !strings.EqualFold(conv.AccountEmail, accountEmail) {
+		conv.AccountEmail = accountEmail
+		changed = true
+	}
+	if geminiURL != "" && (profileID != "" || accountEmail != "") {
+		key := AccountThreadKey(profileID, accountEmail)
+		if conv.GeminiThreads == nil {
+			conv.GeminiThreads = make(map[string]string)
+		}
+		if conv.GeminiThreads[key] != geminiURL {
+			conv.GeminiThreads[key] = geminiURL
+			changed = true
+		}
 	}
 	if !changed {
 		return nil
 	}
 	return s.saveLocked()
+}
+
+// ResolveGeminiURL returns the web thread URL belonging to the current account/profile,
+// or empty string when switching to an account that has not yet initialized a web thread.
+func (s *Store) ResolveGeminiURL(conversationID, profileID, accountEmail string) (url string, accountSwitched bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	conv, _, ok := s.getLocked(conversationID)
+	if !ok {
+		return "", false
+	}
+	effectiveProfile := strings.TrimSpace(profileID)
+	if effectiveProfile == "" {
+		effectiveProfile = "default"
+	}
+	effectiveEmail := strings.TrimSpace(accountEmail)
+
+	lastMsgEmail := ""
+	for i := len(conv.Messages) - 1; i >= 0; i-- {
+		if conv.Messages[i].Role == "assistant" && conv.Messages[i].Status == "complete" && strings.TrimSpace(conv.Messages[i].AccountEmail) != "" {
+			lastMsgEmail = strings.TrimSpace(conv.Messages[i].AccountEmail)
+			break
+		}
+	}
+	if lastMsgEmail != "" && effectiveEmail != "" && !strings.EqualFold(lastMsgEmail, effectiveEmail) {
+		accountSwitched = true
+	} else if effectiveEmail == "" && conv.ProfileID != "" && conv.ProfileID != effectiveProfile {
+		accountSwitched = true
+	}
+
+	if len(conv.GeminiThreads) > 0 {
+		key := AccountThreadKey(effectiveProfile, effectiveEmail)
+		if mapped, exists := conv.GeminiThreads[key]; exists && mapped != "" {
+			return mapped, accountSwitched
+		}
+		return "", accountSwitched
+	}
+
+	if conv.GeminiURL == "" {
+		return "", accountSwitched
+	}
+	ownerEmail := lastMsgEmail
+	if ownerEmail == "" {
+		ownerEmail = strings.TrimSpace(conv.AccountEmail)
+	}
+	if effectiveEmail != "" {
+		if ownerEmail != "" && !strings.EqualFold(ownerEmail, effectiveEmail) {
+			return "", true
+		}
+		if ownerEmail == "" && ((conv.ProfileID != "" && conv.ProfileID != effectiveProfile) || (conv.ProfileID == "" && effectiveProfile != "default")) {
+			return "", conv.ProfileID != "" && conv.ProfileID != effectiveProfile
+		}
+		return conv.GeminiURL, accountSwitched
+	}
+	if ownerEmail != "" {
+		return "", accountSwitched
+	}
+	if (conv.ProfileID != "" && conv.ProfileID != effectiveProfile) || (conv.ProfileID == "" && effectiveProfile != "default") {
+		return "", conv.ProfileID != "" && conv.ProfileID != effectiveProfile
+	}
+	return conv.GeminiURL, accountSwitched
 }
 
 func (s *Store) SetAssistantMeta(conversationID, model, accountEmail string) error {
@@ -426,34 +555,62 @@ func (s *Store) PrepareRegenerate(conversationID string) (string, Conversation, 
 }
 
 func (s *Store) CancelActive(conversationID string) error {
+	return s.CancelActiveWithMessage(conversationID, "已手动停止生成。")
+}
+
+func (s *Store) CancelActiveWithMessage(conversationID, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, index, ok := s.getLocked(conversationID)
 	if !ok {
 		return ErrConversationNotFound
 	}
+	if cancelConversationLocked(&s.Conversations[index], reason) {
+		return s.saveLocked()
+	}
+	return nil
+}
+
+func (s *Store) CancelAllActive(reason string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var affected []string
+	for i := range s.Conversations {
+		if cancelConversationLocked(&s.Conversations[i], reason) {
+			affected = append(affected, s.Conversations[i].ID)
+		}
+	}
+	if len(affected) > 0 {
+		_ = s.saveLocked()
+	}
+	return affected
+}
+
+func cancelConversationLocked(conv *Conversation, reason string) bool {
+	if strings.TrimSpace(reason) == "" {
+		reason = "已手动停止生成。"
+	}
 	changed := false
-	for i := range s.Conversations[index].Messages {
-		msg := &s.Conversations[index].Messages[i]
+	for i := range conv.Messages {
+		msg := &conv.Messages[i]
 		if msg.Role == "assistant" && (msg.Status == "queued" || msg.Status == "running") {
 			if strings.TrimSpace(msg.Content) != "" {
 				msg.Status = "complete"
 			} else {
 				msg.Status = "error"
-				msg.Content = "已手动停止生成。"
+				msg.Content = reason
 			}
 			changed = true
 		} else if msg.Role == "tool" && msg.Status == "running" {
 			msg.Status = "complete"
-			msg.Result = map[string]any{"ok": false, "error": map[string]string{"code": "CANCELLED", "message": "用户已停止当前生成"}}
+			msg.Result = map[string]any{"ok": false, "error": map[string]string{"code": "CANCELLED", "message": reason}}
 			changed = true
 		}
 	}
-	if !changed {
-		return nil
+	if changed {
+		conv.UpdatedAt = time.Now().UTC()
 	}
-	s.Conversations[index].UpdatedAt = time.Now().UTC()
-	return s.saveLocked()
+	return changed
 }
 
 func (s *Store) AddUserMessage(conversationID, content string) (Message, error) {
@@ -750,24 +907,29 @@ func (s *Store) Usage(days int) Usage {
 			continue
 		}
 		usage.Conversations++
-		convModel := conversation.Model
-		convAccount := ""
-		for _, msg := range conversation.Messages {
-			if msg.AccountEmail != "" {
-				convAccount = msg.AccountEmail
+		// User and tool messages precede the assistant message that owns their turn.
+		turnAccount, turnModel := "", ""
+		for i := len(conversation.Messages) - 1; i >= 0; i-- {
+			message := conversation.Messages[i]
+			if message.Role == "assistant" {
+				turnAccount, turnModel = message.AccountEmail, message.Model
 			}
-		}
-		for _, message := range conversation.Messages {
 			date := message.CreatedAt.UTC().Format("2006-01-02")
 			index, ok := dayIndex[date]
 			age := now.Sub(message.CreatedAt.UTC())
 			msgModel := message.Model
 			if msgModel == "" {
-				msgModel = convModel
+				msgModel = turnModel
+			}
+			if msgModel == "" {
+				msgModel = conversation.Model
 			}
 			msgAccount := message.AccountEmail
 			if msgAccount == "" {
-				msgAccount = convAccount
+				msgAccount = turnAccount
+			}
+			if message.Role == "user" {
+				turnAccount, turnModel = "", ""
 			}
 			accStat := getAccountStat(msgAccount)
 			if message.Role == "tool" {

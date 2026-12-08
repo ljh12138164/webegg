@@ -237,15 +237,32 @@ func (s *Service) fileRead(input FileReadInput) (any, error) {
 	}
 	lines := splitLines(string(data))
 	start := bounded(input.StartLine, 1, 1, max(1, len(lines)))
-	limit := bounded(input.LineLimit, 250, 1, 500)
+	limit := bounded(input.LineLimit, 400, 1, 1000)
 	end := min(len(lines), start-1+limit)
-	selected := ""
-	if len(lines) > 0 && start-1 < end {
-		selected = strings.Join(lines[start-1:end], "")
+	const maxReadSliceBytes = 48 << 10
+	var selected strings.Builder
+	actualEnd := start - 1
+	partialLine := false
+	for idx := start - 1; idx < end; idx++ {
+		line := lines[idx]
+		if selected.Len()+len(line) > maxReadSliceBytes {
+			if idx == start-1 {
+				cut := maxReadSliceBytes
+				for !utf8.RuneStart(line[cut]) {
+					cut--
+				}
+				selected.WriteString(line[:cut])
+				actualEnd = idx + 1
+				partialLine = true
+			}
+			break
+		}
+		selected.WriteString(line)
+		actualEnd = idx + 1
 	}
 	return map[string]any{
-		"path": relative, "size": info.Size, "hash": info.Hash, "content": selected,
-		"startLine": start, "endLine": end, "totalLines": len(lines), "truncated": end < len(lines),
+		"path": relative, "size": info.Size, "hash": info.Hash, "content": selected.String(),
+		"startLine": start, "endLine": actualEnd, "totalLines": len(lines), "truncated": partialLine || actualEnd < len(lines),
 	}, nil
 }
 
@@ -317,11 +334,20 @@ func (s *Service) fileWrite(input FileWriteInput) (any, error) {
 }
 
 func (s *Service) filePatch(input FilePatchInput) (any, error) {
-	if input.OldText == "" {
-		return nil, newToolError("EMPTY_PATCH", "oldText 不能为空")
+	edits := input.Edits
+	if len(edits) == 0 {
+		if input.OldText == "" {
+			return nil, newToolError("EMPTY_PATCH", "oldText 不能为空")
+		}
+		edits = []FilePatchEdit{{OldText: input.OldText, NewText: input.NewText}}
 	}
-	if err := validateText(input.NewText); err != nil {
-		return nil, err
+	for _, edit := range edits {
+		if edit.OldText == "" {
+			return nil, newToolError("EMPTY_PATCH", "oldText 不能为空")
+		}
+		if err := validateText(edit.NewText); err != nil {
+			return nil, err
+		}
 	}
 	project, _, absolute, relative, err := s.resolve(input.ProjectID, input.Path, false)
 	if err != nil {
@@ -334,12 +360,13 @@ func (s *Service) filePatch(input FilePatchInput) (any, error) {
 	if !strings.EqualFold(oldInfo.Hash, input.ExpectedHash) {
 		return nil, newToolError("FILE_CONFLICT", "文件已被修改，请重新读取后再补丁")
 	}
-	content := string(oldData)
-	matches := strings.Count(content, input.OldText)
-	if matches != 1 {
-		return nil, newToolError("PATCH_NOT_UNIQUE", fmt.Sprintf("oldText 匹配次数为 %d，必须恰好为 1", matches))
+	updated := string(oldData)
+	for _, edit := range edits {
+		updated, err = applyUniquePatch(updated, edit.OldText, edit.NewText)
+		if err != nil {
+			return nil, err
+		}
 	}
-	updated := strings.Replace(content, input.OldText, input.NewText, 1)
 	if err := validateText(updated); err != nil {
 		return nil, err
 	}
@@ -354,7 +381,36 @@ func (s *Service) filePatch(input FilePatchInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"patched": true, "backupId": backupID, "oldHash": oldInfo.Hash, "file": info}, nil
+	return map[string]any{"patched": true, "editsApplied": len(edits), "backupId": backupID, "oldHash": oldInfo.Hash, "file": info}, nil
+}
+
+func applyUniquePatch(content, oldText, newText string) (string, error) {
+	matches := strings.Count(content, oldText)
+	if matches == 1 {
+		return strings.Replace(content, oldText, newText, 1), nil
+	}
+	if matches > 1 {
+		return "", newToolError("PATCH_NOT_UNIQUE", fmt.Sprintf("oldText 匹配次数为 %d，必须恰好为 1", matches))
+	}
+	// Adapt LF/CRLF line endings automatically when exact match misses solely due to EOL style.
+	if strings.Contains(content, "\r\n") && !strings.Contains(oldText, "\r\n") && strings.Contains(oldText, "\n") {
+		oldCRLF := strings.ReplaceAll(oldText, "\n", "\r\n")
+		newCRLF := strings.ReplaceAll(strings.ReplaceAll(newText, "\r\n", "\n"), "\n", "\r\n")
+		if crlfMatches := strings.Count(content, oldCRLF); crlfMatches == 1 {
+			return strings.Replace(content, oldCRLF, newCRLF, 1), nil
+		} else if crlfMatches > 1 {
+			return "", newToolError("PATCH_NOT_UNIQUE", fmt.Sprintf("oldText 匹配次数为 %d，必须恰好为 1", crlfMatches))
+		}
+	} else if !strings.Contains(content, "\r\n") && strings.Contains(oldText, "\r\n") {
+		oldLF := strings.ReplaceAll(oldText, "\r\n", "\n")
+		newLF := strings.ReplaceAll(newText, "\r\n", "\n")
+		if lfMatches := strings.Count(content, oldLF); lfMatches == 1 {
+			return strings.Replace(content, oldLF, newLF, 1), nil
+		} else if lfMatches > 1 {
+			return "", newToolError("PATCH_NOT_UNIQUE", fmt.Sprintf("oldText 匹配次数为 %d，必须恰好为 1", lfMatches))
+		}
+	}
+	return "", newToolError("PATCH_NOT_UNIQUE", "oldText 匹配次数为 0，必须恰好为 1")
 }
 
 func (s *Service) fileDelete(input FileDeleteInput) (any, error) {

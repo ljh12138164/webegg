@@ -39,7 +39,7 @@ type FileReadInput struct {
 	ProjectID string `json:"projectId" jsonschema:"Authorized project ID"`
 	Path      string `json:"path" jsonschema:"Project-relative file path"`
 	StartLine int    `json:"startLine,omitempty" jsonschema:"One-based first line; default 1"`
-	LineLimit int    `json:"lineLimit,omitempty" jsonschema:"Maximum lines from 1 to 500; default 250"`
+	LineLimit int    `json:"lineLimit,omitempty" jsonschema:"Maximum lines from 1 to 1000; default 400"`
 }
 type FileCreateInput struct {
 	ProjectID  string `json:"projectId" jsonschema:"Authorized project ID"`
@@ -54,13 +54,18 @@ type FileWriteInput struct {
 	ExpectedHash string `json:"expectedHash" jsonschema:"SHA-256 returned by the latest file read or stat"`
 	ApprovalID   string `json:"approvalId,omitempty" jsonschema:"One-time local approval ID; normally supplied by WebEgg"`
 }
+type FilePatchEdit struct {
+	OldText string `json:"oldText" jsonschema:"Exact text that must occur exactly once"`
+	NewText string `json:"newText" jsonschema:"Replacement text"`
+}
 type FilePatchInput struct {
-	ProjectID    string `json:"projectId" jsonschema:"Authorized project ID"`
-	Path         string `json:"path" jsonschema:"Project-relative existing file path"`
-	OldText      string `json:"oldText" jsonschema:"Exact text that must occur exactly once"`
-	NewText      string `json:"newText" jsonschema:"Replacement text"`
-	ExpectedHash string `json:"expectedHash" jsonschema:"SHA-256 returned by the latest file read or stat"`
-	ApprovalID   string `json:"approvalId,omitempty" jsonschema:"One-time local approval ID; normally supplied by WebEgg"`
+	ProjectID    string          `json:"projectId" jsonschema:"Authorized project ID"`
+	Path         string          `json:"path" jsonschema:"Project-relative existing file path"`
+	OldText      string          `json:"oldText,omitempty" jsonschema:"Exact text that must occur exactly once for single edit"`
+	NewText      string          `json:"newText,omitempty" jsonschema:"Replacement text for single edit"`
+	Edits        []FilePatchEdit `json:"edits,omitempty" jsonschema:"Optional ordered edits applied sequentially in one atomic write"`
+	ExpectedHash string          `json:"expectedHash" jsonschema:"SHA-256 returned by the latest file read or stat"`
+	ApprovalID   string          `json:"approvalId,omitempty" jsonschema:"One-time local approval ID; normally supplied by WebEgg"`
 }
 type FileDeleteInput struct {
 	ProjectID    string `json:"projectId" jsonschema:"Authorized project ID"`
@@ -140,7 +145,7 @@ func (s *Service) Register(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_read", Description: "Read a bounded UTF-8 text slice from an authorized project file.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, s.fileReadHandler)
 	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_create", Description: "Create a new UTF-8 text file. The parent directory must exist and the file must not already exist."}, s.fileCreateHandler)
 	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_write", Description: "Atomically replace an existing UTF-8 text file with hash conflict detection and an isolated backup."}, s.fileWriteHandler)
-	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_patch", Description: "Replace exact text that occurs exactly once in an existing file, with hash conflict detection and backup."}, s.filePatchHandler)
+	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_patch", Description: "Replace exact text (single oldText/newText or ordered edits array) in an existing file, with hash conflict detection and backup."}, s.filePatchHandler)
 	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_delete", Description: "Move a project file to an isolated backup location instead of permanently deleting it."}, s.fileDeleteHandler)
 	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_move", Description: "Rename or move one project file to a new project-relative path without overwriting."}, s.fileMoveHandler)
 	mcp.AddTool(server, &mcp.Tool{Name: "webegg_file_copy", Description: "Copy one UTF-8 project file to a new project-relative path without overwriting."}, s.fileCopyHandler)

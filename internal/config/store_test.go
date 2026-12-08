@@ -99,18 +99,18 @@ func TestAutoHideHostPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if store.AutoHideHost() {
-		t.Fatal("expected AutoHideHost default false")
+	if !store.AutoHideHost() {
+		t.Fatal("expected AutoHideHost default true")
 	}
-	if err := store.SetAutoHideHost(true); err != nil {
+	if err := store.SetAutoHideHost(false); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := Open(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reopened.AutoHideHost() {
-		t.Fatal("expected AutoHideHost=true after reload")
+	if reopened.AutoHideHost() {
+		t.Fatal("expected AutoHideHost=false after reload")
 	}
 }
 
